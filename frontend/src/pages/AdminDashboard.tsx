@@ -14,13 +14,11 @@ import AuditLogTab from "../components/admin/AuditLogTab";
 
 const ROLES = [
   { value: "employee", label: "Employee" },
-  { value: "manager", label: "Manager" },
   { value: "system_admin", label: "System Administrator" },
 ] as const;
 
 const ROLE_LABELS: Record<string, string> = {
   employee: "Employee",
-  manager: "Manager",
   system_admin: "System Administrator",
 };
 
