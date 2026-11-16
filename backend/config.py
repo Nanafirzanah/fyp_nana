@@ -30,6 +30,9 @@ S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "")
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
 RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "")
 
+# Address of the web app, used for the login link in the welcome e-mail.
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+
 MAX_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024
 
 # Locked files are encrypted whole in the browser, so they get a smaller cap.

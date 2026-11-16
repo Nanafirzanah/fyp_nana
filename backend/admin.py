@@ -85,16 +85,16 @@ def register_employee(
             {
                 "from": config.RESEND_FROM_EMAIL,
                 "to": body.personal_email,
-                "subject": "Welcome to DocuVault - Your Account Details",
+                "subject": "Welcome to SafeFile - Your Account Details",
                 "html": f"""
                 <p>Hello {body.name},</p>
-                <p>Your DocuVault account has been created.</p>
+                <p>Your SafeFile account has been created.</p>
                 <p><strong>Login email:</strong> {body.email}</p>
                 <p><strong>Temporary Password:</strong> {body.temp_password}</p>
                 <p>Please log in and complete your account setup.
                 You will be prompted to set a new password on first login.</p>
                 <br/>
-                <p>Click <a href="https://fyp.dev-r.org">here</a> to login</p>
+                <p>Click <a href="{config.FRONTEND_URL}">here</a> to login</p>
                 <br/><br/>
                 <p>Best Regards</p>
                 <p>IT Admin</p>
