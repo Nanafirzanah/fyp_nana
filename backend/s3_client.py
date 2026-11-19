@@ -79,6 +79,15 @@ def generate_view_url(s3_key: str, content_type: str, expires_in: int = 300) -> 
     )
 
 
+def iter_object_chunks(s3_key: str, chunk_size: int = 1024 * 1024):
+    """Read a stored object piece by piece, so a big file is never held in memory."""
+    body = _s3.get_object(Bucket=S3_BUCKET_NAME, Key=s3_key)["Body"]
+    try:
+        yield from body.iter_chunks(chunk_size)
+    finally:
+        body.close()
+
+
 def download_file_by_key(s3_key: str) -> bytes:
     """
     Download a file's raw bytes from S3 by its key.

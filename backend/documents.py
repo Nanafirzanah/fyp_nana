@@ -19,6 +19,7 @@ import logging
 import bcrypt
 import dynamodb_client
 import s3_client
+import scanner
 from preview import preview_content_type
 
 from fastapi import (
@@ -42,10 +43,73 @@ from config import (
     MAX_KDF_ITERATIONS,
     UNLOCK_MAX_FAILED_ATTEMPTS,
     UNLOCK_LOCKOUT_SECONDS,
+    SCAN_RECEIPT_SECONDS,
 )
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------- virus scanning
+# Every scan is written to ScanLogs. If the scanner cannot be reached the request is
+# refused (the system fails closed): a file is never accepted unscanned by mistake.
+
+
+def _scan_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail="The virus scanner is not available. Try again later.",
+    )
+
+
+def _scan_bytes(data: bytes) -> scanner.ScanResult:
+    try:
+        return scanner.scan_bytes(data)
+    except scanner.ScannerUnavailable as e:
+        logger.error("ClamAV scan failed: %s", e)
+        raise _scan_unavailable()
+
+
+def _scan_object(s3_key: str) -> scanner.ScanResult:
+    """Scan a stored object by streaming it from S3 to clamd."""
+    try:
+        return scanner.scan_chunks(s3_client.iter_object_chunks(s3_key))
+    except scanner.ScannerUnavailable as e:
+        logger.error("ClamAV scan failed for %s: %s", s3_key, e)
+        raise _scan_unavailable()
+    except ClientError as e:
+        logger.error("S3 read for scan failed for %s: %s", s3_key, e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to read the stored file")
+
+
+def _log_scan(
+    department: str,
+    file_id: str,
+    file_name: str,
+    user_email: str,
+    scan_type: str,
+    result: scanner.ScanResult,
+) -> None:
+    """Write the ScanLogs entry. A failure here is logged and never fails the request."""
+    try:
+        dynamodb_client.create_scan_log(
+            department=department,
+            file_id=file_id,
+            file_name=file_name,
+            user_email=user_email,
+            scan_type=scan_type,
+            result=result.status,
+            details=result.signature,
+        )
+    except ClientError as e:
+        logger.error("ScanLogs write failed for %s: %s", file_name, e, exc_info=True)
+
+
+def _infected(result: scanner.ScanResult, consequence: str) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail=f"A virus was found in this file ({result.signature}). {consequence}",
+    )
 
 
 CONTENT_TYPE_EXTENSIONS: dict[str, str] = {
@@ -116,6 +180,15 @@ async def upload_document(
                 status_code=413, detail="File exceeds 50MB upload limit."
             )
     file_bytes = bytes(file_bytes)
+
+    # Scan before anything is stored: an infected file is rejected.
+    scan = await asyncio.to_thread(_scan_bytes, file_bytes)
+    if scan.status == "infected":
+        await asyncio.to_thread(
+            _log_scan, department, file_id, display_name, employee["email"], "upload", scan
+        )
+        raise _infected(scan, "The file was not uploaded.")
+
     # boto3 calls block, so run them in worker threads: otherwise one slow upload
     # would freeze the event loop and parallel uploads would queue behind it.
     try:
@@ -154,7 +227,13 @@ async def upload_document(
 
     # The audit entry is written after the response is sent (saves one AWS round trip).
     background.add_task(_audit, department, "upload", employee, file_id, display_name)
+    background.add_task(
+        _log_scan, department, file_id, display_name, employee["email"], "upload", scan
+    )
 
+    # "not_fully_scanned" means the file has its own password, so ClamAV could not
+    # look inside it; the browser tells the user.
+    document["scan_result"] = scan.status
     return document
 
 
@@ -182,11 +261,17 @@ async def upload_locked_document(
     kdf_iterations: int = Form(...),
     iv: str = Form(...),
     original_content_type: str = Form(...),
+    scan_id: str = Form(...),
     folder_id: str | None = Query(default=None),
     employee: dict = Depends(get_current_employee),
 ):
     """
     Upload a file that the browser has already encrypted (AES-256-GCM).
+
+    The server cannot read the ciphertext, so the browser first sent the original
+    file to POST /documents/scan. The scan_id from that call must be shown here: it is
+    single use, short lived and bound to this user, this file name and the file size
+    (ciphertext size = scanned size + 16).
 
     The body is ciphertext. The password and the AES key never reach the server;
     it only receives the verifier, which it stores as bcrypt(verifier) in
@@ -222,6 +307,25 @@ async def upload_locked_document(
     if len(cipher) < GCM_TAG_BYTES:
         raise HTTPException(status_code=400, detail="Invalid encrypted file")
     plaintext_size = len(cipher) - GCM_TAG_BYTES
+
+    try:
+        await asyncio.to_thread(
+            dynamodb_client.consume_scan_receipt,
+            department,
+            scan_id,
+            employee["email"],
+            display_name,
+            plaintext_size,
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise HTTPException(
+                status_code=400,
+                detail="The virus scan receipt is missing, already used, expired or "
+                "does not match this file. Scan the file again.",
+            )
+        logger.error("Scan receipt check failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to check the scan receipt")
 
     real_content_type = (
         original_content_type
@@ -301,6 +405,60 @@ async def upload_locked_document(
     return document
 
 
+@router.post("/scan")
+async def scan_before_locking(
+    file: UploadFile = File(...),
+    employee: dict = Depends(get_current_employee),
+):
+    """
+    Scan the original (unencrypted) file of a locked upload. The server keeps it only in
+    memory for the scan and discards it. A clean (or not fully scanned) result returns a
+    scan_id that the locked upload must show; an infected file is refused.
+    """
+    department = employee["department"]
+    if not department:
+        raise HTTPException(
+            status_code=403, detail="No department assigned to this account."
+        )
+    display_name = os.path.basename(file.filename or "")
+    if not display_name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    data = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        data.extend(chunk)
+        if len(data) > MAX_LOCKED_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Locked files are limited to {MAX_LOCKED_FILE_BYTES // (1024 * 1024)}MB.",
+            )
+    data = bytes(data)
+
+    scan = await asyncio.to_thread(_scan_bytes, data)
+    if scan.status == "infected":
+        await asyncio.to_thread(
+            _log_scan, department, "", display_name, employee["email"], "upload", scan
+        )
+        raise _infected(scan, "The file was not uploaded.")
+
+    try:
+        receipt = await asyncio.to_thread(
+            dynamodb_client.create_scan_receipt,
+            department,
+            display_name,
+            employee["email"],
+            len(data),
+            scan.status,
+            scan.signature,
+            SCAN_RECEIPT_SECONDS,
+        )
+    except ClientError as e:
+        logger.error("ScanLogs receipt failed for %s: %s", display_name, e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to record the scan")
+
+    return {"scan_id": receipt["scan_id"], "result": scan.status}
+
+
 @router.post("/{file_id}/lock")
 async def lock_existing_document(
     file_id: str,
@@ -354,6 +512,15 @@ async def lock_existing_document(
             status_code=413,
             detail=f"Files over {MAX_LOCKED_FILE_BYTES // (1024 * 1024)}MB cannot be locked.",
         )
+
+    # The server reads this plaintext object itself, so it scans it before the file is
+    # encrypted: after locking, nobody (the server included) can look inside it.
+    scan = await asyncio.to_thread(_scan_object, old_key)
+    await asyncio.to_thread(
+        _log_scan, department, file_id, document["display_name"], employee["email"], "lock", scan
+    )
+    if scan.status == "infected":
+        raise _infected(scan, "The file was not locked.")
 
     cipher = bytearray()
     while chunk := await file.read(1024 * 1024):
@@ -487,11 +654,16 @@ def list_documents(
 def view_document(
     file_id: str,
     background: BackgroundTasks,
+    allow_infected: bool = Query(default=False),
     employee: dict = Depends(get_current_employee),
 ):
     """
     Short-lived URL that shows an unlocked file inline (PDF, image, text, CSV).
     Locked files cannot be viewed here: the browser decrypts them after unlock.
+
+    The file is scanned first. If a virus is found no URL is given, only a warning
+    ({"infected": true, "signature": ...}); the user may continue by asking again
+    with allow_infected=true.
     """
     department = employee["department"]
     if not department:
@@ -512,6 +684,18 @@ def view_document(
             status_code=400, detail="Preview is not available for this file type"
         )
 
+    scan = _scan_object(document["s3_key"])
+    _log_scan(
+        department, file_id, document["display_name"], employee["email"], "view", scan
+    )
+    if scan.status == "infected" and not allow_infected:
+        return {
+            "file_id": file_id,
+            "filename": document["display_name"],
+            "infected": True,
+            "signature": scan.signature,
+        }
+
     try:
         url = s3_client.generate_view_url(document["s3_key"], content_type)
     except ClientError as e:
@@ -520,23 +704,30 @@ def view_document(
         )
         raise HTTPException(status_code=503, detail="Failed to generate preview link")
 
-    background.add_task(_audit, department, "view", employee, file_id, document["display_name"])
+    action = "view_infected" if scan.status == "infected" else "view"
+    background.add_task(_audit, department, action, employee, file_id, document["display_name"])
 
     return {
         "file_id": file_id,
         "filename": document["display_name"],
         "content_type": content_type,
         "url": url,
+        "scan_result": scan.status,
     }
 
 
 @router.get("/download/{file_id}")
 def download_document(
     file_id: str,
+    allow_infected: bool = Query(default=False),
     employee: dict = Depends(get_current_employee),
 ):
     """
-    Generate a URL to download the file
+    Generate a URL to download the file.
+
+    The file is scanned first. If a virus is found no URL is given, only a warning
+    ({"infected": true, "signature": ...}); the user may continue by asking again
+    with allow_infected=true.
     """
     department = employee["department"]
     if not department:
@@ -550,6 +741,18 @@ def download_document(
             status_code=403,
             detail="This file is locked. Unlock it with its password.",
         )
+
+    scan = _scan_object(document["s3_key"])
+    _log_scan(
+        department, file_id, document["display_name"], employee["email"], "download", scan
+    )
+    if scan.status == "infected" and not allow_infected:
+        return {
+            "file_id": file_id,
+            "filename": document["display_name"],
+            "infected": True,
+            "signature": scan.signature,
+        }
 
     try:
         url = s3_client.generate_download_url(
@@ -565,7 +768,7 @@ def download_document(
     try:
         dynamodb_client.create_audit_log_entry(
             department=department,
-            action="download",
+            action="download_infected" if scan.status == "infected" else "download",
             actor_email=employee["email"],
             target_type="document",
             target_id=file_id,
@@ -578,6 +781,7 @@ def download_document(
         "file_id": file_id,
         "filename": document["display_name"],
         "url": url,
+        "scan_result": scan.status,
     }
 
 

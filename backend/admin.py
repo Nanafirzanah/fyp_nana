@@ -14,6 +14,7 @@ from dynamodb_client import (
     update_employee_department,
     set_employee_status,
     get_audit_logs,
+    get_scan_logs,
 )
 
 router = APIRouter(prefix="/admin")
@@ -214,3 +215,23 @@ def list_audit_log(
         logger.error("DynamoDB get audit logs failed: %s", e, exc_info=True)
         raise HTTPException(status_code=503, detail="Failed to retrieve audit log")
     return {"department": dept, "action": action, "logs": logs}
+
+
+@router.get("/scan-logs")
+def list_scan_logs(
+    department: str | None = Query(default=None),
+    result: str | None = Query(default=None),
+    limit: int = Query(default=200, le=1000),
+    _: dict = Depends(require_admin),
+):
+    """
+    ClamAV scan log (file, user, result, time, scan type), admin only.
+    result filters: clean, infected, not_fully_scanned.
+    """
+    dept = department.lower().strip() if department else None
+    try:
+        logs = get_scan_logs(department=dept, result=result or None, limit=limit)
+    except ClientError as e:
+        logger.error("DynamoDB get scan logs failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to retrieve scan log")
+    return {"department": dept, "result": result, "logs": logs}

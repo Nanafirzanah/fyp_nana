@@ -18,3 +18,24 @@ os.environ.setdefault("AWS_REGION", "ap-southeast-2")
 os.environ.setdefault("AWS_DEFAULT_REGION", "ap-southeast-2")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def scanning_is_clean(monkeypatch):
+    """
+    By default every scan says "clean" and no scan record touches DynamoDB, so the tests
+    never need clamd or AWS. A test that cares about scanning overrides these.
+    """
+    import dynamodb_client
+    import s3_client
+    import scanner
+
+    monkeypatch.setattr(scanner, "scan_bytes", lambda data: scanner.ScanResult("clean"))
+    monkeypatch.setattr(scanner, "scan_chunks", lambda chunks: scanner.ScanResult("clean"))
+    monkeypatch.setattr(s3_client, "iter_object_chunks", lambda key, chunk_size=0: iter([b"data"]))
+    monkeypatch.setattr(dynamodb_client, "create_scan_log", lambda **kw: {"scan_id": "log1", **kw})
+    monkeypatch.setattr(dynamodb_client, "create_scan_receipt", lambda *a, **k: {"scan_id": "receipt1"})
+    monkeypatch.setattr(dynamodb_client, "consume_scan_receipt", lambda *a, **k: None)

@@ -74,6 +74,7 @@ def test_view_returns_an_inline_url_and_audits(client, monkeypatch, audit):
         "filename": "report.pdf",
         "content_type": "application/pdf",
         "url": "https://s3/ops/f1",
+        "scan_result": "clean",
     }
     assert urls == [("ops/f1", "application/pdf")]
     assert audit == ["view"]

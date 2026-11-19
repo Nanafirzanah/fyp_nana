@@ -49,6 +49,16 @@ MAX_KDF_ITERATIONS = 5_000_000
 UNLOCK_MAX_FAILED_ATTEMPTS = 5
 UNLOCK_LOCKOUT_SECONDS = 5 * 60
 
+# ClamAV runs as the clamd daemon (for example in Docker) and the backend sends
+# each file to it over TCP (INSTREAM). The default is the local container.
+CLAMD_HOST = os.getenv("CLAMD_HOST", "127.0.0.1")
+CLAMD_PORT = int(os.getenv("CLAMD_PORT", "3310"))
+CLAMD_TIMEOUT_SECONDS = int(os.getenv("CLAMD_TIMEOUT_SECONDS", "60"))
+
+# A locked file is scanned before it is encrypted. The scan gives the browser a
+# single-use receipt that the locked upload must show, valid for this long.
+SCAN_RECEIPT_SECONDS = 10 * 60
+
 ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")

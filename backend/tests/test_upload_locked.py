@@ -24,6 +24,7 @@ def b64(n: int) -> str:
 
 VERIFIER = b64(32)
 GOOD_FORM = {
+    "scan_id": "receipt1",
     "verifier": VERIFIER,
     "kdf_salt": b64(16),
     "kdf_iterations": "600000",

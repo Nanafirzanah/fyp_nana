@@ -9,7 +9,7 @@ Cognito owns authentication entirely.
 import boto3
 import uuid
 import config
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _dynamodb = boto3.resource("dynamodb", region_name=config.AWS_REGION)
 _employees_table = _dynamodb.Table(config.DYNAMODB_EMPLOYEES_TABLE)
@@ -585,6 +585,7 @@ def create_scan_log(
     scan_type: str,
     result: str,
     details: str | None = None,
+    extra: dict | None = None,
 ) -> dict:
     timestamp = datetime.now(timezone.utc).isoformat()
     item = {
@@ -599,8 +600,67 @@ def create_scan_log(
     }
     if details:
         item["details"] = details
+    if extra:
+        item.update(extra)
     _scan_logs_table.put_item(Item=item)
     return item
+
+
+def create_scan_receipt(
+    department: str,
+    file_name: str,
+    user_email: str,
+    file_size: int,
+    result: str,
+    details: str | None,
+    valid_seconds: int,
+) -> dict:
+    """
+    Scan log entry that doubles as the single-use receipt for a locked upload.
+    The scan_id is bound to the user, the file name and the plaintext size.
+    """
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=valid_seconds)).isoformat()
+    return create_scan_log(
+        department=department,
+        file_id="",
+        file_name=file_name,
+        user_email=user_email,
+        scan_type="upload",
+        result=result,
+        details=details,
+        extra={"file_size": file_size, "receipt_used": False, "expires_at": expires_at},
+    )
+
+
+def consume_scan_receipt(
+    department: str, scan_id: str, user_email: str, file_name: str, plaintext_size: int
+) -> None:
+    """
+    Mark a receipt as used. Raises ClientError(ConditionalCheckFailedException) unless the
+    receipt exists, belongs to this user and file name, matches the plaintext size, came from
+    a clean (or not fully scanned) result, is unused and has not expired.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    _scan_logs_table.update_item(
+        Key={"department": department, "scan_id": scan_id},
+        UpdateExpression="SET receipt_used = :t, used_at = :now",
+        ConditionExpression=(
+            "attribute_exists(scan_id) AND user_email = :u AND file_name = :n "
+            "AND file_size = :s AND receipt_used = :f AND expires_at > :now "
+            "AND #r IN (:clean, :partial)"
+        ),
+        ExpressionAttributeNames={"#r": "result"},
+        ExpressionAttributeValues={
+            ":t": True,
+            ":f": False,
+            ":now": now,
+            ":u": user_email,
+            ":n": file_name,
+            ":s": plaintext_size,
+            ":clean": "clean",
+            ":partial": "not_fully_scanned",
+        },
+    )
 
 
 def get_scan_logs(
