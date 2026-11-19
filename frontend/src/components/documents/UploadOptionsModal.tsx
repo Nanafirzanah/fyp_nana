@@ -1,13 +1,17 @@
 /**
  * Shown after files or a folder are picked, before anything is uploaded.
- * Two steps, as in the SafeFile prototype:
+ * Steps, as in the SafeFile prototype:
  *   1. "File or Folder Upload": what will be uploaded, a "Lock Files" tick, Upload.
  *   2. "Security Options": the lock password (only when Lock Files is ticked).
+ *   2b. When Lock Files is NOT ticked, a warning asks the user to confirm
+ *       that the files really should be uploaded without protection
+ *       (supervisor feedback, Demo 1).
  * Locked files are encrypted in the browser; the password never leaves it.
  */
 
 import { useState } from "react";
 import {
+  ShieldAlert,
   UploadCloud,
   FileText,
   FileSpreadsheet,
@@ -99,7 +103,9 @@ export default function UploadOptionsModal({
   onConfirm,
   onClose,
 }: UploadOptionsModalProps) {
-  const [step, setStep] = useState<"options" | "security">("options");
+  const [step, setStep] = useState<"options" | "confirm-unlocked" | "security">(
+    "options",
+  );
   const [lockEnabled, setLockEnabled] = useState(false);
 
   const topFolder = singleTopFolder(items);
@@ -117,7 +123,8 @@ export default function UploadOptionsModal({
 
   function handleUpload() {
     if (!lockEnabled) {
-      onConfirm(null);
+      // Do not upload yet: make the user confirm that the files stay unprotected.
+      setStep("confirm-unlocked");
     } else if (!tooLargeProblem) {
       setStep("security");
     }
@@ -199,6 +206,58 @@ export default function UploadOptionsModal({
               className="mt-5 w-full rounded-lg bg-blue-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {lockEnabled ? "Next" : "Upload"}
+            </button>
+            <button
+              onClick={onClose}
+              className="mt-2 w-full rounded-lg px-4 py-2 text-sm font-medium text-slate-500 hover:bg-slate-100"
+            >
+              Cancel
+            </button>
+          </>
+        ) : step === "confirm-unlocked" ? (
+          <>
+            <h2
+              id="upload-options-title"
+              className="flex items-center gap-2 text-base font-semibold text-slate-900 mb-3"
+            >
+              <ShieldAlert
+                size={20}
+                className="text-amber-500"
+                aria-hidden="true"
+              />
+              Upload without locking?
+            </h2>
+            <p className="text-sm text-slate-700">
+              {items.length === 1
+                ? "This file will not be protected."
+                : `These ${items.length} files will not be protected.`}{" "}
+              Files that are not locked are stored as they are, so anyone in
+              your department, and anyone with access to the cloud storage, can
+              read them.
+            </p>
+            <p className="mt-2 text-sm text-slate-700">
+              Locked files are encrypted in your browser before upload and need
+              your password to open.
+            </p>
+            <p className="mt-2 text-sm font-medium text-slate-800">
+              Are you sure you do not want to lock{" "}
+              {items.length === 1 ? "this file" : "these files"}?
+            </p>
+
+            <button
+              onClick={() => {
+                setLockEnabled(true);
+                setStep("options");
+              }}
+              className="mt-5 w-full rounded-lg bg-blue-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-600 transition-colors"
+            >
+              Lock {items.length === 1 ? "the file" : "the files"}
+            </button>
+            <button
+              onClick={() => onConfirm(null)}
+              className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              Upload without lock
             </button>
             <button
               onClick={onClose}

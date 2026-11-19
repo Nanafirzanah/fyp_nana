@@ -568,6 +568,7 @@ export default function DocumentsPage({
     try {
       const { url } = await getDownloadUrl(idToken, doc.file_id);
       window.open(url, "_blank", "noopener,noreferrer");
+      toast.success("Download started", { description: doc.display_name });
     } catch (err) {
       console.error(err);
       toast.error("Download failed. Try again");
