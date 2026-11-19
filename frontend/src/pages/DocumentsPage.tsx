@@ -81,6 +81,15 @@ type ActionTarget =
   | { type: "folder"; item: Folder }
   | { type: "file"; item: Document };
 
+// A refusal (403) carries a reason from the server, such as "only the owner of a
+// locked file can ..."; show it instead of the generic message.
+function failureMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.startsWith("403:")) {
+    return err.message.slice(4).trim() || fallback;
+  }
+  return fallback;
+}
+
 export default function DocumentsPage({
   profile,
   idToken,
@@ -523,7 +532,7 @@ export default function DocumentsPage({
       toast.success("Renamed successfully");
     } catch (err) {
       console.error(err);
-      toast.error("Rename failed. Try again");
+      toast.error(failureMessage(err, "Rename failed. Try again"));
     }
   }
 
@@ -553,7 +562,7 @@ export default function DocumentsPage({
       );
     } catch (err) {
       console.error(err);
-      toast.error("Delete failed. Try again.", { id });
+      toast.error(failureMessage(err, "Delete failed. Try again."), { id });
     }
   }
 
@@ -873,6 +882,7 @@ export default function DocumentsPage({
                 onFileView={handleView}
                 onFileLock={handleLockRequest}
                 currentUserEmail={profile.email}
+                isAdmin={profile.role === "system_admin"}
                 onFileRename={(file) =>
                   setRenameTarget({ type: "file", item: file })
                 }

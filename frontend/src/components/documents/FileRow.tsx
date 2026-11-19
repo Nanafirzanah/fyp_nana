@@ -26,6 +26,11 @@ interface FileRowProps {
   onView?: (document: Document) => void;
   /** Given only when the signed-in user may lock this file. */
   onLock?: (document: Document) => void;
+  /**
+   * False for a locked file that belongs to someone else (and the user is not an
+   * administrator): rename, move and delete are then hidden. The server enforces it too.
+   */
+  canManage?: boolean;
   onRename: (document: Document) => void;
   onDelete: (document: Document) => void;
   onMove: (document: Document) => void;
@@ -128,6 +133,7 @@ export default function FileRow({
   onDownload,
   onView,
   onLock,
+  canManage = true,
   onRename,
   onDelete,
   onMove,
@@ -164,22 +170,26 @@ export default function FileRow({
       icon: <Download size={14} />,
       onClick: () => onDownload(document),
     },
-    {
-      label: "Rename",
-      icon: <Pencil size={14} />,
-      onClick: () => onRename(document),
-    },
-    {
-      label: "Move",
-      icon: <Move size={14} />,
-      onClick: () => onMove(document),
-    },
-    {
-      label: "Delete",
-      icon: <Trash2 size={14} />,
-      onClick: () => onDelete(document),
-      danger: true,
-    },
+    ...(canManage
+      ? [
+          {
+            label: "Rename",
+            icon: <Pencil size={14} />,
+            onClick: () => onRename(document),
+          },
+          {
+            label: "Move",
+            icon: <Move size={14} />,
+            onClick: () => onMove(document),
+          },
+          {
+            label: "Delete",
+            icon: <Trash2 size={14} />,
+            onClick: () => onDelete(document),
+            danger: true,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -191,7 +201,7 @@ export default function FileRow({
         menuRef.current?.openAt(e.clientX, e.clientY);
       }}
     >
-      {onToggleSelect && (
+      {onToggleSelect && canManage && (
         <input
           type="checkbox"
           checked={selected}
@@ -253,17 +263,19 @@ export default function FileRow({
         >
           <Download size={15} />
         </button>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onRename(document);
-          }}
-          title="Rename"
-          aria-label={`Rename ${document.display_name}`}
-          className="p-1.5 rounded-md hover:bg-slate-200 hover:text-slate-700 transition-colors"
-        >
-          <Pencil size={15} />
-        </button>
+        {canManage && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onRename(document);
+            }}
+            title="Rename"
+            aria-label={`Rename ${document.display_name}`}
+            className="p-1.5 rounded-md hover:bg-slate-200 hover:text-slate-700 transition-colors"
+          >
+            <Pencil size={15} />
+          </button>
+        )}
       </div>
       <ContextMenu items={menuItems} ref={menuRef} />
     </div>

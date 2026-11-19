@@ -32,7 +32,7 @@ from fastapi import (
     Query,
 )
 from pydantic import BaseModel
-from dependencies import get_current_employee
+from dependencies import get_current_employee, require_locked_access
 from botocore.exceptions import ClientError
 from config import (
     MAX_UPLOAD_SIZE_BYTES,
@@ -715,6 +715,8 @@ def rename_document(
     if document is None:
         raise HTTPException(status_code=404, detail="File not found")
 
+    require_locked_access(document, employee, "rename")
+
     base_name = raw_name.rsplit(".", 1)[0] if "." in raw_name else raw_name
     base_name = base_name.strip()
     if not base_name:
@@ -778,6 +780,16 @@ def move_items(
                 detail="Cannot move a folder into one of its own subfolders",
             )
 
+    # Check every file first so that a refused file stops the whole move.
+    try:
+        for file_id in body.file_ids:
+            document = dynamodb_client.get_document(department, file_id)
+            if document is not None:
+                require_locked_access(document, employee, "move")
+    except ClientError as e:
+        logger.error("Move check failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to validate move")
+
     try:
         for file_id in body.file_ids:
             dynamodb_client.move_document(department, file_id, destination)
@@ -824,6 +836,8 @@ def delete_document(
     document = dynamodb_client.get_document(department, file_id)
     if document is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+    require_locked_access(document, employee, "delete")
 
     try:
         s3_client.delete_file_by_key(document["s3_key"])

@@ -15,6 +15,8 @@ interface ContentListProps {
   onFileLock?: (document: Document) => void;
   /** Email of the signed-in user: only they can lock the files they uploaded. */
   currentUserEmail?: string;
+  /** A system administrator may also rename, move and delete locked files. */
+  isAdmin?: boolean;
   onFileRename: (document: Document) => void;
   onFileDelete: (document: Document) => void;
   onFileOpen?: (document: Document) => void;
@@ -37,6 +39,7 @@ export default function ContentList({
   onFileView,
   onFileLock,
   currentUserEmail,
+  isAdmin = false,
   onFileRename,
   onFileDelete,
   onFileOpen,
@@ -101,6 +104,9 @@ export default function ContentList({
           onView={onFileView}
           onLock={
             file.uploaded_by === currentUserEmail ? onFileLock : undefined
+          }
+          canManage={
+            !file.is_locked || isAdmin || file.uploaded_by === currentUserEmail
           }
           onRename={onFileRename}
           onDelete={onFileDelete}

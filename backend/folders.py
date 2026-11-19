@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 import dynamodb_client
 import s3_client
-from dependencies import get_current_employee
+from dependencies import can_manage_locked, get_current_employee
 
 router = APIRouter(prefix="/folders", tags=["folders"])
 logger = logging.getLogger(__name__)
@@ -172,10 +172,24 @@ def delete_folder(
             department, folder_id
         )
 
+        # A locked file inside may belong to someone else: refuse before deleting anything.
+        files_by_folder = {
+            fid: dynamodb_client.get_documents_by_department(department, folder_id=fid)
+            for fid in all_folder_ids
+        }
+        for files in files_by_folder.values():
+            for file in files:
+                if not can_manage_locked(file, employee):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "This folder holds a locked file that belongs to someone "
+                            "else. Only its owner or an administrator can delete it."
+                        ),
+                    )
+
         for fid in all_folder_ids:
-            files = dynamodb_client.get_documents_by_department(
-                department, folder_id=fid
-            )
+            files = files_by_folder[fid]
             for file in files:
                 s3_client.delete_file_by_key(file["s3_key"])
                 dynamodb_client.delete_document(department, file["file_id"])
