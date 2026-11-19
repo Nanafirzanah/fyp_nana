@@ -57,6 +57,8 @@ export interface UploadResponse {
   content_type: string;
   is_locked?: boolean;
   lock_kdf?: LockKdf;
+  /** "not_fully_scanned": the file has its own password, so ClamAV could not look inside. */
+  scan_result?: ScanResultStatus;
 }
 
 export interface UnlockResponse {
@@ -74,8 +76,12 @@ export interface ViewResponse {
   file_id: string;
   filename: string;
   content_type: string;
-  /** Short-lived URL that shows the file inline. */
-  url: string;
+  /** Short-lived URL that shows the file inline. Absent when a virus warning is returned. */
+  url?: string;
+  /** Set when ClamAV found a virus: no URL is given until the user chooses to continue. */
+  infected?: boolean;
+  signature?: string;
+  scan_result?: ScanResultStatus;
 }
 
 export interface LockResponse {
@@ -86,10 +92,22 @@ export interface LockResponse {
   old_object_deleted: boolean;
 }
 
+export type ScanResultStatus = "clean" | "infected" | "not_fully_scanned";
+
 export interface DownloadResponse {
   file_id: string;
   filename: string;
-  url: string;
+  /** Absent when a virus warning is returned. */
+  url?: string;
+  /** Set when ClamAV found a virus: no URL is given until the user chooses to continue. */
+  infected?: boolean;
+  signature?: string;
+  scan_result?: ScanResultStatus;
+}
+
+export interface ScanReceipt {
+  scan_id: string;
+  result: ScanResultStatus;
 }
 
 export interface ScanLogEntry {
@@ -98,10 +116,16 @@ export interface ScanLogEntry {
   file_id: string;
   file_name: string;
   user_email: string;
-  scan_type: "upload" | "download" | "lock";
+  scan_type: "upload" | "download" | "view" | "lock";
   result: "clean" | "infected" | "not_fully_scanned" | "error";
   timestamp: string;
   details?: string;
+}
+
+export interface ScanLogResponse {
+  department: string | null;
+  result: string | null;
+  logs: ScanLogEntry[];
 }
 
 export interface FolderListResponse {

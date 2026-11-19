@@ -11,6 +11,7 @@ import {
   unlockEmployee,
 } from "../api/adminApi";
 import AuditLogTab from "../components/admin/AuditLogTab";
+import ScanLogTab from "../components/admin/ScanLogTab";
 
 const ROLES = [
   { value: "employee", label: "Employee" },
@@ -96,9 +97,9 @@ export default function AdminDashboard({ idToken }: AdminDashboardProps) {
   const [editingEmail, setEditingEmail] = useState<string | null>(null);
   const [editDept, setEditDept] = useState("");
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"employees" | "audit-log">(
-    "employees",
-  );
+  const [activeTab, setActiveTab] = useState<
+    "employees" | "audit-log" | "scan-log"
+  >("employees");
 
   function setField<K extends keyof RegisterEmployeePayload>(
     key: K,
@@ -222,6 +223,13 @@ export default function AdminDashboard({ idToken }: AdminDashboardProps) {
           className={`px-4 py-2 text-sm font-medium ${activeTab === "audit-log" ? "border-b-2 border-blue-600 text-blue-700" : "text-slate-500 hover:text-slate-700"}`}
         >
           Audit Log
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("scan-log")}
+          className={`px-4 py-2 text-sm font-medium ${activeTab === "scan-log" ? "border-b-2 border-blue-600 text-blue-700" : "text-slate-500 hover:text-slate-700"}`}
+        >
+          Scan Log
         </button>
       </div>
 
@@ -630,6 +638,10 @@ export default function AdminDashboard({ idToken }: AdminDashboardProps) {
             )}
           </section>
         </>
+      )}
+
+      {activeTab === "scan-log" && (
+        <ScanLogTab idToken={idToken} employees={employees} />
       )}
 
       {activeTab === "audit-log" && (

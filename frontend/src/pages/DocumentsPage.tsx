@@ -20,6 +20,7 @@ import {
   getDownloadUrl,
   getViewUrl,
   lockDocument,
+  scanDocument,
 } from "../api/documentsApi";
 import {
   listFolders,
@@ -34,6 +35,7 @@ import UploadOptionsModal from "../components/documents/UploadOptionsModal";
 import UnlockModal from "../components/documents/UnlockModal";
 import PreviewModal from "../components/documents/PreviewModal";
 import LockFileModal from "../components/documents/LockFileModal";
+import VirusWarningModal from "../components/documents/VirusWarningModal";
 import {
   createEncryptionContext,
   encryptWithContext,
@@ -90,6 +92,12 @@ function failureMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+// "422: A virus was found in this file (Eicar-Test-Signature). ..." -> " (Eicar-Test-Signature)"
+function virusName(message: string): string {
+  const match = message.match(/\(([^)]+)\)/);
+  return match ? ` (${match[1]})` : "";
+}
+
 export default function DocumentsPage({
   profile,
   idToken,
@@ -125,6 +133,11 @@ export default function DocumentsPage({
   const [error, setError] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<ActionTarget | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ActionTarget | null>(null);
+  const [virusWarning, setVirusWarning] = useState<{
+    doc: Document;
+    signature: string;
+    purpose: "download" | "view";
+  } | null>(null);
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -416,19 +429,32 @@ export default function DocumentsPage({
       const key = item.folderPath.join("/");
       if (brokenPaths.has(key)) throw new Error("folder-failed");
       const targetFolderId = folderIds.get(key);
+      let notFullyScanned: boolean;
       if (context) {
+        // The server cannot read a locked file afterwards, so the original is
+        // scanned first; the receipt proves the scan at upload.
+        const receipt = await scanDocument(idToken, item.file);
+        notFullyScanned = receipt.result === "not_fully_scanned";
         const encrypted = await encryptWithContext(
           context,
           new Uint8Array(await item.file.arrayBuffer()),
         );
-        await uploadLockedDocument(idToken, item.file, encrypted, targetFolderId);
+        await uploadLockedDocument(
+          idToken,
+          item.file,
+          encrypted,
+          receipt.scan_id,
+          targetFolderId,
+        );
       } else {
-        await uploadDocument(idToken, item.file, targetFolderId);
+        const uploaded = await uploadDocument(idToken, item.file, targetFolderId);
+        notFullyScanned = uploaded.scan_result === "not_fully_scanned";
       }
       finished++;
       if (total > 1) {
         toast.loading(`${verb} ${finished} of ${total}...`, { id });
       }
+      return { notFullyScanned };
     });
 
     const failed: { name: string; reason: string }[] = [];
@@ -442,13 +468,22 @@ export default function DocumentsPage({
         reason:
           message === "folder-failed"
             ? "could not create its folder"
-            : message.startsWith("413")
-              ? password
-                ? "exceeds the 25MB limit for locked files"
-                : "exceeds the 50MB upload limit"
-              : "upload failed",
+            : message.startsWith("422")
+              ? `a virus was found${virusName(message)}`
+              : message.includes("virus scanner")
+                ? "the virus scanner is not available"
+                : message.startsWith("413")
+                  ? password
+                    ? "exceeds the 25MB limit for locked files"
+                    : "exceeds the 50MB upload limit"
+                  : "upload failed",
       });
     });
+    const unscanned = results.flatMap((result, index) =>
+      result.status === "fulfilled" && result.value.notFullyScanned
+        ? [displayPath(items[index])]
+        : [],
+    );
     const succeededCount = total - failed.length;
 
     if (succeededCount > 0 || foldersCreated > 0) {
@@ -487,6 +522,15 @@ export default function DocumentsPage({
       );
     } else {
       toast.dismiss(id);
+    }
+
+    if (unscanned.length > 0) {
+      toast.warning(
+        unscanned.length === 1
+          ? `"${unscanned[0]}" has its own password, so the virus scanner could not look inside it.`
+          : `${unscanned.length} files have their own password, so the virus scanner could not look inside them.`,
+        { duration: 10000 },
+      );
     }
 
     const shown = failed.slice(0, 5);
@@ -568,19 +612,40 @@ export default function DocumentsPage({
 
   // DOWNLOAD
 
-  async function handleDownload(doc: Document) {
+  async function handleDownload(doc: Document, allowInfected = false) {
     if (doc.is_locked) {
       setUnlockPurpose("download");
       setUnlockTarget(doc);
       return;
     }
+    const id = toast.loading("Scanning the file for viruses...");
     try {
-      const { url } = await getDownloadUrl(idToken, doc.file_id);
-      window.open(url, "_blank", "noopener,noreferrer");
+      const response = await getDownloadUrl(idToken, doc.file_id, allowInfected);
+      toast.dismiss(id);
+      if (response.infected) {
+        setVirusWarning({
+          doc,
+          signature: response.signature ?? "a virus",
+          purpose: "download",
+        });
+        return;
+      }
+      window.open(response.url, "_blank", "noopener,noreferrer");
       toast.success("Download started", { description: doc.display_name });
+      if (response.scan_result === "not_fully_scanned") {
+        toast.warning(
+          "This file has its own password, so the virus scanner could not look inside it.",
+          { duration: 10000 },
+        );
+      }
     } catch (err) {
       console.error(err);
-      toast.error("Download failed. Try again");
+      toast.error(
+        err instanceof Error && err.message.includes("virus scanner")
+          ? "The virus scanner is not available. Try again later."
+          : "Download failed. Try again",
+        { id },
+      );
     }
   }
 
@@ -601,8 +666,13 @@ export default function DocumentsPage({
   async function handleLockConfirm(password: string) {
     if (!lockTarget) return;
     const doc = lockTarget;
-    const { url } = await getDownloadUrl(idToken, doc.file_id);
-    const response = await fetch(url);
+    const found = await getDownloadUrl(idToken, doc.file_id);
+    if (found.infected || !found.url) {
+      throw new Error(
+        `A virus was found in this file (${found.signature ?? "unknown"}). The file was not locked.`,
+      );
+    }
+    const response = await fetch(found.url);
     if (!response.ok) throw new Error("Could not read the file. Try again.");
     const plaintext = new Uint8Array(await response.arrayBuffer());
 
@@ -641,7 +711,7 @@ export default function DocumentsPage({
   // Free any decrypted preview if the page is left while it is open.
   useEffect(() => () => previewRevokeRef.current?.(), []);
 
-  async function handleView(doc: Document) {
+  async function handleView(doc: Document, allowInfected = false) {
     const kind = previewKind(doc.display_name);
     if (!kind) {
       toast.info(
@@ -654,9 +724,19 @@ export default function DocumentsPage({
       setUnlockTarget(doc);
       return;
     }
-    const id = toast.loading("Opening preview...");
+    const id = toast.loading("Scanning the file for viruses...");
     try {
-      const { url } = await getViewUrl(idToken, doc.file_id);
+      const response = await getViewUrl(idToken, doc.file_id, allowInfected);
+      if (response.infected || !response.url) {
+        toast.dismiss(id);
+        setVirusWarning({
+          doc,
+          signature: response.signature ?? "a virus",
+          purpose: "view",
+        });
+        return;
+      }
+      const url = response.url;
       if (kind === "text" || kind === "csv") {
         const response = await fetch(url);
         if (!response.ok) throw new Error("fetch failed");
@@ -668,7 +748,12 @@ export default function DocumentsPage({
       toast.dismiss(id);
     } catch (err) {
       console.error(err);
-      toast.error("Could not open the preview. Try again.", { id });
+      toast.error(
+        err instanceof Error && err.message.includes("virus scanner")
+          ? "The virus scanner is not available. Try again later."
+          : "Could not open the preview. Try again.",
+        { id },
+      );
     }
   }
 
@@ -940,6 +1025,22 @@ export default function DocumentsPage({
           decrypted={!!preview.blob}
           onDownload={handlePreviewDownload}
           onClose={closePreview}
+        />
+      )}
+
+      {/* ClamAV found a virus in an unlocked file: continue or cancel */}
+      {virusWarning && (
+        <VirusWarningModal
+          fileName={virusWarning.doc.display_name}
+          signature={virusWarning.signature}
+          purpose={virusWarning.purpose}
+          onCancel={() => setVirusWarning(null)}
+          onContinue={() => {
+            const { doc, purpose } = virusWarning;
+            setVirusWarning(null);
+            if (purpose === "download") void handleDownload(doc, true);
+            else void handleView(doc, true);
+          }}
         />
       )}
 

@@ -266,6 +266,23 @@ npm run dev
 
 The app will be available at `http://localhost:5173`.
 
+### Virus scanner (ClamAV)
+
+The backend scans every file with ClamAV and refuses uploads, locks and downloads when the
+scanner cannot be reached, so start it before you use the app. The `clamav/` folder holds a
+Dockerfile (the official image plus the limits and the "password-protected file" alerts the
+backend relies on):
+
+```bash
+docker build -t safefile-clamav clamav
+docker run -d --name safefile-clamav -p 127.0.0.1:3310:3310 safefile-clamav
+```
+
+The first start downloads the virus database (a few minutes) and clamd needs about 1 GB of
+memory. Set `CLAMD_HOST` / `CLAMD_PORT` in `backend/.env` if clamd runs somewhere else. With
+the container running, `pytest` also runs `tests/test_clamd_live.py` (EICAR, a clean file and a
+password-protected ZIP against the real scanner); without it those tests are skipped.
+
 ### 4. Create your first admin account
 
 Registration happens only through the Admin Panel, and the Admin Panel itself requires an existing admin account — so the very first employee must be created directly, either via the AWS Cognito console (create a user manually, then add a matching row in the `Employees` DynamoDB table with `role` set to `system_admin`) or via the AWS CLI (`aws cognito-idp admin-create-user`).

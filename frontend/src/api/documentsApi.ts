@@ -12,6 +12,7 @@ import type {
   UnlockResponse,
   LockResponse,
   ViewResponse,
+  ScanReceipt,
 } from "../types";
 import { getApiBaseUrl, authHeaders, handleResponse } from "./utils";
 import type { EncryptedFile } from "../crypto/lockCrypto";
@@ -38,6 +39,26 @@ export async function uploadDocument(
 }
 
 /**
+ * Scan the original file before it is encrypted. The server cannot read a locked
+ * file afterwards, so this is the only virus scan a locked file gets at upload.
+ * Returns a single-use receipt that the locked upload must show. A virus is refused
+ * with "422: ...".
+ */
+export async function scanDocument(
+  idToken: string,
+  file: File,
+): Promise<ScanReceipt> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch(`${getApiBaseUrl()}/documents/scan`, {
+    method: "POST",
+    headers: authHeaders(idToken),
+    body: formData,
+  });
+  return handleResponse<ScanReceipt>(response);
+}
+
+/**
  * Upload a file the browser has already encrypted. The body is ciphertext; only
  * the verifier and the public key-derivation parameters accompany it. The
  * password and the AES key are never sent.
@@ -46,6 +67,7 @@ export async function uploadLockedDocument(
   idToken: string,
   file: File,
   encrypted: EncryptedFile,
+  scanId: string,
   folderId?: string,
 ): Promise<UploadResponse> {
   const formData = new FormData();
@@ -62,6 +84,7 @@ export async function uploadLockedDocument(
     "original_content_type",
     file.type || "application/octet-stream",
   );
+  formData.append("scan_id", scanId);
 
   const url = new URL(`${getApiBaseUrl()}/documents/upload-locked`);
   if (folderId) url.searchParams.set("folder_id", folderId);
@@ -96,9 +119,12 @@ export async function listDocuments(
 export async function getDownloadUrl(
   idToken: string,
   fileId: string,
+  allowInfected = false,
 ): Promise<DownloadResponse> {
+  // The file is scanned first. If a virus is found the answer has infected: true and
+  // no url; ask again with allowInfected = true if the user chooses to continue.
   const response = await fetch(
-    `${getApiBaseUrl()}/documents/download/${fileId}`,
+    `${getApiBaseUrl()}/documents/download/${fileId}${allowInfected ? "?allow_infected=true" : ""}`,
     {
       headers: authHeaders(idToken),
     },
@@ -111,10 +137,14 @@ export async function getDownloadUrl(
 export async function getViewUrl(
   idToken: string,
   fileId: string,
+  allowInfected = false,
 ): Promise<ViewResponse> {
-  const response = await fetch(`${getApiBaseUrl()}/documents/view/${fileId}`, {
-    headers: authHeaders(idToken),
-  });
+  const response = await fetch(
+    `${getApiBaseUrl()}/documents/view/${fileId}${allowInfected ? "?allow_infected=true" : ""}`,
+    {
+      headers: authHeaders(idToken),
+    },
+  );
   return handleResponse<ViewResponse>(response);
 }
 

@@ -2,6 +2,7 @@ import type {
   Employee,
   RegisterEmployeePayload,
   AuditLogResponse,
+  ScanLogResponse,
 } from "../types";
 import { getApiBaseUrl, authHeaders, handleResponse } from "./utils";
 
@@ -75,4 +76,19 @@ export async function getAuditLog(
     { headers: authHeaders(idToken) },
   );
   return handleResponse<AuditLogResponse>(response);
+}
+
+export async function getScanLog(
+  idToken: string,
+  filters: { department?: string; result?: string } = {},
+): Promise<ScanLogResponse> {
+  const params = new URLSearchParams();
+  if (filters.department) params.set("department", filters.department);
+  if (filters.result) params.set("result", filters.result);
+  const query = params.toString();
+  const response = await fetch(
+    `${getApiBaseUrl()}/admin/scan-logs${query ? `?${query}` : ""}`,
+    { headers: authHeaders(idToken) },
+  );
+  return handleResponse<ScanLogResponse>(response);
 }
