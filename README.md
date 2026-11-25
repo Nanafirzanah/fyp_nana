@@ -334,6 +334,15 @@ Registration happens only through the Admin Panel, and the Admin Panel itself re
 
 ---
 
+## Content-Security-Policy
+
+A locked file is decrypted in the browser, so the page's JavaScript must be trusted. The frontend
+build writes `dist/_headers` (Cloudflare Pages applies it) with a Content-Security-Policy that
+allows only the app's own scripts and connections to the API, Amazon Cognito and Amazon S3. It is
+generated from `VITE_API_BASE_URL` and `VITE_COGNITO_USER_POOL_ID` (`frontend/vite.csp.ts`), so
+rebuild after changing either. To check the built app locally with the same headers, run
+`npm run build` and `npm run preview` in `frontend/`.
+
 ## CI/CD
 
 Pushing to `main` with changes under `backend/` triggers the GitHub Actions workflow:

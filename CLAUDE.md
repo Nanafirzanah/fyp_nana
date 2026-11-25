@@ -30,7 +30,7 @@ Backend tests: `pip install -r requirements-dev.txt` then `pytest` from `backend
 
 - A push to `main` that touches `backend/**` **auto-deploys to production** on Elastic Beanstalk (`.github/workflows/deploy-backend.yml`). Work on a feature branch and merge deliberately.
 - nginx (`backend/.platform/nginx/conf.d/https.conf`) terminates TLS with a Cloudflare origin cert and sets `client_max_body_size 55M`; the app itself caps uploads at `MAX_UPLOAD_SIZE_BYTES` (50 MB, `config.py`).
-- The frontend is built for Cloudflare Pages (`frontend/wrangler.toml`).
+- The frontend is built for Cloudflare Pages (`frontend/wrangler.toml`). The build also writes `dist/_headers` with a Content-Security-Policy (`frontend/vite.csp.ts`, wired in `vite.config.ts`, unit-tested in `vite.csp.test.ts`): scripts only from the app itself, connections only to the API, Cognito and S3. Presigned S3 links look like `https://<bucket>.s3.amazonaws.com/...` (no region in the host), so the policy allows both that and the regional host; this was found by testing the built app with `npm run preview`, which serves the same headers. If the API address or AWS region changes, rebuild (the policy is generated from `VITE_API_BASE_URL` and `VITE_COGNITO_USER_POOL_ID`).
 
 ## Architecture (existing code)
 
