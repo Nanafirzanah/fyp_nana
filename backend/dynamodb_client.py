@@ -112,6 +112,43 @@ def delete_folder(department: str, folder_id: str) -> None:
     _folders_table.delete_item(Key={"department": department, "folder_id": folder_id})
 
 
+def get_folder(department: str, folder_id: str) -> dict | None:
+    response = _folders_table.get_item(
+        Key={"department": department, "folder_id": folder_id}
+    )
+    return response.get("Item")
+
+
+def lock_folder(
+    department: str, folder_id: str, lock_kdf: dict, modified_by: str
+) -> None:
+    """
+    Mark a folder as locked and store its PUBLIC key-derivation parameters
+    ({version, kdf, iterations, salt}). The verifier hash never goes on the Folders
+    item (the list endpoint serves it); it lives in FilePasswords under folder#<id>.
+    Conditional: raises ClientError "ConditionalCheckFailedException" if the folder is
+    already locked or no longer exists, so two locks cannot race.
+    """
+    _folders_table.update_item(
+        Key={"department": department, "folder_id": folder_id},
+        UpdateExpression=(
+            "SET is_locked = :true, lock_kdf = :kdf, "
+            "last_modified_by = :mb, last_modified_at = :ma"
+        ),
+        ConditionExpression=(
+            "attribute_exists(folder_id) AND "
+            "(attribute_not_exists(is_locked) OR is_locked = :false)"
+        ),
+        ExpressionAttributeValues={
+            ":true": True,
+            ":false": False,
+            ":kdf": lock_kdf,
+            ":mb": modified_by,
+            ":ma": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
 def get_all_subfolder_ids(department: str, folder_id: str) -> list[str]:
     """
     Recursively collect all sub-folder IDS under a given folder.

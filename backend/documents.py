@@ -20,6 +20,13 @@ import bcrypt
 import dynamodb_client
 import s3_client
 import scanner
+from folder_locks import (
+    find_locked_ancestor,
+    folder_gate_id,
+    folders_by_id,
+    require_locked_folder_access,
+    same_key_settings,
+)
 from preview import preview_content_type
 
 from fastapi import (
@@ -166,6 +173,16 @@ async def upload_document(
     if not display_name:
         raise HTTPException(status_code=400, detail="Invalid filename")
 
+    if folder_id:
+        locked_folder = await asyncio.to_thread(
+            find_locked_ancestor, department, folder_id
+        )
+        if locked_folder is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This folder is locked: files must be locked with the folder password.",
+            )
+
     file_id = str(uuid.uuid4())
     s3_key = f"{department}/{file_id}"
     content_type = file.content_type or "application/octet-stream"
@@ -307,6 +324,10 @@ async def upload_locked_document(
     if len(cipher) < GCM_TAG_BYTES:
         raise HTTPException(status_code=400, detail="Invalid encrypted file")
     plaintext_size = len(cipher) - GCM_TAG_BYTES
+
+    await _enforce_folder_lock(
+        department, folder_id, employee, verifier, kdf_salt, kdf_iterations, display_name
+    )
 
     try:
         await asyncio.to_thread(
@@ -500,6 +521,16 @@ async def lock_existing_document(
     _decode_b64(iv, 12, "iv")
     if not MIN_KDF_ITERATIONS <= kdf_iterations <= MAX_KDF_ITERATIONS:
         raise HTTPException(status_code=400, detail="Invalid key derivation settings")
+
+    await _enforce_folder_lock(
+        department,
+        document.get("folder_id"),
+        employee,
+        verifier,
+        kdf_salt,
+        kdf_iterations,
+        document["display_name"],
+    )
 
     old_key = document["s3_key"]
     try:
@@ -785,6 +816,123 @@ def download_document(
     }
 
 
+async def _locked_folder_gate(department: str, document: dict) -> dict | None:
+    """
+    The locked folder whose password also unlocks this file, or None. A file belongs
+    to a folder's lock when it sits under that folder and carries the folder's salt;
+    a file that was locked on its own earlier keeps its own password.
+    """
+    if not document.get("folder_id"):
+        return None
+    folder = await asyncio.to_thread(
+        find_locked_ancestor, department, document["folder_id"]
+    )
+    if folder is None:
+        return None
+    salt = (document.get("lock_kdf") or {}).get("salt")
+    if salt and salt == (folder.get("lock_kdf") or {}).get("salt"):
+        return folder
+    return None
+
+
+async def _check_verifier(
+    department: str,
+    gate_id: str,
+    verifier: str,
+    employee: dict,
+    audit_id: str,
+    audit_name: str,
+) -> dict:
+    """
+    Check a verifier against the FilePasswords item gate_id (a file id, or
+    folder#<folder_id>) and count wrong attempts: UNLOCK_MAX_FAILED_ATTEMPTS wrong
+    verifiers start a lockout of UNLOCK_LOCKOUT_SECONDS. Returns the item on a match.
+    """
+    try:
+        gate = dynamodb_client.get_file_password(department, gate_id)
+    except ClientError as e:
+        logger.error("DynamoDB get file password failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to unlock file")
+    if gate is None:
+        logger.error("Locked item %s has no FilePasswords item", gate_id)
+        raise HTTPException(status_code=500, detail="Lock data is missing for this file")
+
+    now = int(datetime.now(timezone.utc).timestamp())
+    locked_until = dynamodb_client.unlock_locked_until(gate)
+    if locked_until is not None:
+        minutes = max(1, -(-(locked_until - now) // 60))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {minutes} minute(s).",
+        )
+
+    matches = await asyncio.to_thread(
+        bcrypt.checkpw,
+        verifier.encode("ascii"),
+        gate["verifier_hash"].encode("ascii"),
+    )
+    if matches:
+        return gate
+
+    try:
+        result = dynamodb_client.register_failed_unlock(
+            department, gate_id, UNLOCK_MAX_FAILED_ATTEMPTS, UNLOCK_LOCKOUT_SECONDS
+        )
+    except ClientError as e:
+        logger.error("DynamoDB register failed unlock: %s", e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to unlock file")
+    _audit(department, "unlock_failed", employee, audit_id, audit_name)
+    if result["locked_until"] is not None:
+        _audit(department, "unlock_lockout", employee, audit_id, audit_name)
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Too many failed attempts. Try again in "
+                f"{UNLOCK_LOCKOUT_SECONDS // 60} minute(s)."
+            ),
+        )
+    attempts_left = UNLOCK_MAX_FAILED_ATTEMPTS - result["failed_attempts"]
+    raise HTTPException(
+        status_code=403,
+        detail=f"Invalid password. {attempts_left} attempt(s) left.",
+    )
+
+
+async def _enforce_folder_lock(
+    department: str,
+    folder_id: str | None,
+    employee: dict,
+    verifier: str,
+    kdf_salt: str,
+    kdf_iterations: int,
+    audit_name: str,
+) -> None:
+    """
+    Files added to a locked folder (or any folder under it) must be locked with the
+    folder password: same salt and iterations, and a verifier that matches the folder's.
+    Wrong verifiers count against the folder's own rate limit, so the upload route
+    cannot be used to guess the folder password.
+    """
+    if not folder_id:
+        return
+    folder = await asyncio.to_thread(find_locked_ancestor, department, folder_id)
+    if folder is None:
+        return
+    if not same_key_settings(folder, kdf_salt, kdf_iterations):
+        raise HTTPException(
+            status_code=400,
+            detail="This folder is locked: files must be locked with the folder password.",
+        )
+    await _check_verifier(
+        department,
+        folder_gate_id(folder["folder_id"]),
+        verifier,
+        employee,
+        folder["folder_id"],
+        folder.get("name", audit_name),
+    )
+
+
 def _audit(department: str, action: str, employee: dict, file_id: str, name: str):
     """Audit failures are logged but never fail the request."""
     try:
@@ -827,56 +975,28 @@ async def unlock_document(
 
     _decode_b64(body.verifier, 32, "verifier")
 
-    try:
-        file_password = dynamodb_client.get_file_password(department, file_id)
-    except ClientError as e:
-        logger.error("DynamoDB get file password failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=503, detail="Failed to unlock file")
-    if file_password is None:
-        logger.error("Locked file %s has no FilePasswords item", file_id)
-        raise HTTPException(status_code=500, detail="Lock data is missing for this file")
+    # A file in a locked folder is unlocked by the folder password, and wrong attempts
+    # are counted per folder (so many files cannot multiply the guesses).
+    folder = await _locked_folder_gate(department, document)
+    gate_id = folder_gate_id(folder["folder_id"]) if folder else file_id
 
-    now = int(datetime.now(timezone.utc).timestamp())
-    locked_until = dynamodb_client.unlock_locked_until(file_password)
-    if locked_until is not None:
-        minutes = max(1, -(-(locked_until - now) // 60))
-        raise HTTPException(
-            status_code=429,
-            detail=f"Too many failed attempts. Try again in {minutes} minute(s).",
-        )
-
-    matches = await asyncio.to_thread(
-        bcrypt.checkpw,
-        body.verifier.encode("ascii"),
-        file_password["verifier_hash"].encode("ascii"),
+    gate = await _check_verifier(
+        department, gate_id, body.verifier, employee, file_id, document["display_name"]
     )
-
-    if not matches:
+    if gate_id == file_id:
+        file_password = gate
+    else:
         try:
-            result = dynamodb_client.register_failed_unlock(
-                department, file_id, UNLOCK_MAX_FAILED_ATTEMPTS, UNLOCK_LOCKOUT_SECONDS
-            )
+            file_password = dynamodb_client.get_file_password(department, file_id)
         except ClientError as e:
-            logger.error("DynamoDB register failed unlock: %s", e, exc_info=True)
+            logger.error("DynamoDB get file password failed: %s", e, exc_info=True)
             raise HTTPException(status_code=503, detail="Failed to unlock file")
-        _audit(department, "unlock_failed", employee, file_id, document["display_name"])
-        if result["locked_until"] is not None:
-            _audit(department, "unlock_lockout", employee, file_id, document["display_name"])
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    "Too many failed attempts. Try again in "
-                    f"{UNLOCK_LOCKOUT_SECONDS // 60} minute(s)."
-                ),
-            )
-        attempts_left = UNLOCK_MAX_FAILED_ATTEMPTS - result["failed_attempts"]
-        raise HTTPException(
-            status_code=403,
-            detail=f"Invalid password. {attempts_left} attempt(s) left.",
-        )
+        if file_password is None:
+            logger.error("Locked file %s has no FilePasswords item", file_id)
+            raise HTTPException(status_code=500, detail="Lock data is missing for this file")
 
     try:
-        dynamodb_client.clear_failed_unlocks(department, file_id)
+        dynamodb_client.clear_failed_unlocks(department, gate_id)
         url = s3_client.generate_download_url(
             s3_key=document["s3_key"], filename=document["display_name"]
         )
@@ -963,6 +1083,25 @@ def move_items(
         raise HTTPException(status_code=400, detail="Nothing selected to move")
 
     destination = body.destination_folder_id
+
+    # Locked folders: nothing may be moved INTO one (its files must be locked with the
+    # folder password, which a move cannot check), and a locked folder can only be moved
+    # by its owner or an administrator.
+    if destination or body.folder_ids:
+        try:
+            by_id = folders_by_id(department)
+        except ClientError as e:
+            logger.error("Folder lookup failed for move: %s", e, exc_info=True)
+            raise HTTPException(status_code=503, detail="Failed to validate move")
+        if find_locked_ancestor(department, destination, by_id) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Items cannot be moved into a locked folder. Upload them into it instead.",
+            )
+        for folder_id in body.folder_ids:
+            folder = by_id.get(folder_id)
+            if folder is not None:
+                require_locked_folder_access(folder, employee, "move")
 
     for folder_id in body.folder_ids:
         if folder_id == destination:
