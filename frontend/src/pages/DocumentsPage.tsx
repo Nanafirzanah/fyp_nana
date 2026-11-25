@@ -117,7 +117,8 @@ export default function DocumentsPage({
 }: DocumentsPageProps) {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [files, setFiles] = useState<Document[]>([]);
-  const [loading, setLoading] = useState(true);
+  // The list is "loading" until the data for the current folder has arrived.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [pendingUpload, setPendingUpload] = useState<UploadItem[] | null>(
     null,
@@ -222,23 +223,29 @@ export default function DocumentsPage({
 
   // DATA LOADING
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [foldersData, filesData] = await Promise.all([
+  const dataKey = `${idToken}|${currentFolderId ?? ""}`;
+  const loading = loadedKey !== dataKey;
+
+  // State is only set in the promise callbacks, never directly in the effect below;
+  // a reload after an action refreshes the list quietly.
+  const loadData = useCallback(
+    () =>
+      Promise.all([
         listFolders(idToken, currentFolderId ?? undefined),
         listDocuments(idToken, currentFolderId ?? undefined),
-      ]);
-      setFolders(foldersData.folders);
-      setFiles(filesData.files);
-    } catch (err) {
-      console.error(err);
-      setError("Failed to load doc. Try again");
-    } finally {
-      setLoading(false);
-    }
-  }, [idToken, currentFolderId]);
+      ])
+        .then(([foldersData, filesData]) => {
+          setFolders(foldersData.folders);
+          setFiles(filesData.files);
+          setError(null);
+        })
+        .catch((err) => {
+          console.error(err);
+          setError("Failed to load doc. Try again");
+        })
+        .finally(() => setLoadedKey(dataKey)),
+    [idToken, currentFolderId, dataKey],
+  );
 
   useEffect(() => {
     void loadData();

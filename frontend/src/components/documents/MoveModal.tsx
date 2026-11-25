@@ -45,25 +45,29 @@ export default function MoveModal({
 }: MoveModalProps) {
   const [stack, setStack] = useState<BreadcrumbEntry[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
 
   const currentFolderId = stack.at(-1)?.folderId ?? null;
+  const loading = loadedFor !== (currentFolderId ?? "");
 
-  const loadFolders = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await listFolders(idToken, currentFolderId ?? undefined);
-      setFolders(
-        data.folders.filter((f) => !moveTarget.folderIds.includes(f.folder_id)),
-      );
-    } catch (err) {
-      console.error(err);
-      toast.error("Failed to load folders");
-    } finally {
-      setLoading(false);
-    }
-  }, [idToken, currentFolderId, moveTarget.folderIds]);
+  const loadFolders = useCallback(
+    () =>
+      listFolders(idToken, currentFolderId ?? undefined)
+        .then((data) =>
+          setFolders(
+            data.folders.filter(
+              (f) => !moveTarget.folderIds.includes(f.folder_id),
+            ),
+          ),
+        )
+        .catch((err) => {
+          console.error(err);
+          toast.error("Failed to load folders");
+        })
+        .finally(() => setLoadedFor(currentFolderId ?? "")),
+    [idToken, currentFolderId, moveTarget.folderIds],
+  );
 
   useEffect(() => {
     void loadFolders();

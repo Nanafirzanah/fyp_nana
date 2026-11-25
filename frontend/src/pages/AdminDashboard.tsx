@@ -1,4 +1,4 @@
-import { useState, useEffect, type FormEvent } from "react";
+import { useState, useEffect, useCallback, type FormEvent } from "react";
 import { RefreshCw, Lock, Unlock, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import type { Employee, RegisterEmployeePayload } from "../types";
@@ -108,25 +108,33 @@ export default function AdminDashboard({ idToken }: AdminDashboardProps) {
     setForm((prev) => ({ ...prev, [key]: value }));
   }
 
-  async function loadEmployees() {
+  // State is only set in the promise callbacks, never directly in the effect below.
+  const loadEmployees = useCallback(
+    () =>
+      getEmployees(idToken)
+        .then((data) => {
+          setEmployees(data);
+          setLoadError(null);
+        })
+        .catch((err) =>
+          setLoadError(
+            err instanceof Error ? err.message : "Failed to load employees",
+          ),
+        )
+        .finally(() => setIsLoadingEmployees(false)),
+    [idToken],
+  );
+
+  // The Refresh and Try again buttons show the loading state again.
+  function refreshEmployees() {
     setIsLoadingEmployees(true);
     setLoadError(null);
-    try {
-      const data = await getEmployees(idToken);
-      setEmployees(data);
-    } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : "Failed to load employees",
-      );
-    } finally {
-      setIsLoadingEmployees(false);
-    }
+    void loadEmployees();
   }
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadEmployees();
-  }, [idToken]);
+    void loadEmployees();
+  }, [loadEmployees]);
 
   async function handleRegister(e: FormEvent) {
     e.preventDefault();
@@ -394,7 +402,7 @@ export default function AdminDashboard({ idToken }: AdminDashboardProps) {
               </h2>
               <button
                 type="button"
-                onClick={loadEmployees}
+                onClick={refreshEmployees}
                 disabled={isLoadingEmployees}
                 className="flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50 disabled:opacity-50"
               >
@@ -410,7 +418,7 @@ export default function AdminDashboard({ idToken }: AdminDashboardProps) {
                 <p className="text-sm text-red-600">{loadError}</p>
                 <button
                   type="button"
-                  onClick={loadEmployees}
+                  onClick={refreshEmployees}
                   className="mt-3 text-sm font-medium text-slate-700 hover:underline"
                 >
                   Try again
