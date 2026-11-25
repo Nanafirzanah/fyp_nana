@@ -2,6 +2,7 @@ import { FolderOpen } from "lucide-react";
 import type { Document, Folder } from "../../types";
 import FolderRow from "./FolderRow";
 import FileRow from "./FileRow";
+import { canManageFolder } from "../../utils/folderLocks";
 
 interface ContentListProps {
   folders: Folder[];
@@ -13,6 +14,9 @@ interface ContentListProps {
   onFileDownload: (document: Document) => void;
   onFileView?: (document: Document) => void;
   onFileLock?: (document: Document) => void;
+  onFolderLock?: (folder: Folder) => void;
+  /** The folder being shown is locked (or inside a locked folder): its files cannot be locked one by one. */
+  insideLockedFolder?: boolean;
   /** Email of the signed-in user: only they can lock the files they uploaded. */
   currentUserEmail?: string;
   /** A system administrator may also rename, move and delete locked files. */
@@ -38,6 +42,8 @@ export default function ContentList({
   onFileDownload,
   onFileView,
   onFileLock,
+  onFolderLock,
+  insideLockedFolder = false,
   currentUserEmail,
   isAdmin = false,
   onFileRename,
@@ -81,6 +87,12 @@ export default function ContentList({
           onRename={onFolderRename}
           onDelete={onFolderDelete}
           onMove={onFolderMove}
+          onLock={
+            folder.created_by === currentUserEmail && !insideLockedFolder
+              ? onFolderLock
+              : undefined
+          }
+          canManage={canManageFolder(folder, currentUserEmail ?? "", isAdmin)}
           selected={selectedFolderIds?.has(folder.folder_id)}
           onToggleSelect={onToggleFolderSelect}
         />
@@ -103,7 +115,9 @@ export default function ContentList({
           onDownload={onFileDownload}
           onView={onFileView}
           onLock={
-            file.uploaded_by === currentUserEmail ? onFileLock : undefined
+            file.uploaded_by === currentUserEmail && !insideLockedFolder
+              ? onFileLock
+              : undefined
           }
           canManage={
             !file.is_locked || isAdmin || file.uploaded_by === currentUserEmail

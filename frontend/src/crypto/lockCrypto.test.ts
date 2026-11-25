@@ -155,3 +155,38 @@ describe("lockCrypto", () => {
     await expect(decryptBytes(b.ciphertext, "nope", b.params)).rejects.toBeInstanceOf(InvalidPasswordError);
   });
 });
+
+describe("a locked folder's shared salt", () => {
+  it("keeps the folder's salt, so every file has the same verifier", async () => {
+    const first = await createEncryptionContext("folder pw", FAST);
+    const salt = base64ToBytes(first.params.salt);
+    const again = await createEncryptionContext("folder pw", FAST, salt);
+    expect(again.params.salt).toBe(first.params.salt);
+    expect(again.verifier).toBe(first.verifier);
+  });
+
+  it("gives every file its own IV, and one key opens all of them", async () => {
+    const ctx = await createEncryptionContext("folder pw", FAST);
+    const a = await encryptWithContext(ctx, sampleBytes(500));
+    const b = await encryptWithContext(ctx, sampleBytes(800));
+    expect(a.params.iv).not.toBe(b.params.iv);
+    // a later session derives the key again from the public salt and the password
+    const { aesKey } = await deriveSecrets(
+      "folder pw",
+      base64ToBytes(ctx.params.salt),
+      FAST,
+    );
+    expect((await decryptWithKey(a.ciphertext, aesKey, a.params.iv)).length).toBe(500);
+    expect((await decryptWithKey(b.ciphertext, aesKey, b.params.iv)).length).toBe(800);
+  });
+
+  it("a different password with the same salt gives a different verifier", async () => {
+    const first = await createEncryptionContext("folder pw", FAST);
+    const other = await createEncryptionContext(
+      "another pw",
+      FAST,
+      base64ToBytes(first.params.salt),
+    );
+    expect(other.verifier).not.toBe(first.verifier);
+  });
+});

@@ -18,6 +18,10 @@ export interface Folder {
   created_by_name: string;
   created_at: string;
   parent_folder_id?: string;
+  /** A locked folder: every file in it (and its subfolders) is locked with the folder password. */
+  is_locked?: boolean;
+  /** Public key-derivation parameters of a locked folder, shared by all its files. */
+  lock_kdf?: LockKdf;
 }
 
 /** Public key-derivation parameters of a locked file (not secret). */
@@ -126,6 +130,14 @@ export interface ScanLogResponse {
   department: string | null;
   result: string | null;
   logs: ScanLogEntry[];
+}
+
+export interface LockPlanResponse {
+  folder_id: string;
+  /** Files that still have to be encrypted before the folder can be locked. */
+  files: { file_id: string; display_name: string; file_size: number }[];
+  /** Files that were already locked with their own password. */
+  already_locked: number;
 }
 
 export interface FolderListResponse {

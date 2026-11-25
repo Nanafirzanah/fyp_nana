@@ -151,8 +151,13 @@ export interface EncryptionContext {
 export async function createEncryptionContext(
   password: string,
   iterations: number = KDF_ITERATIONS,
+  /**
+   * Given for a locked folder: every file in it uses the folder's public salt, so one
+   * PBKDF2 run covers them all. Without it a fresh random salt is made.
+   */
+  existingSalt?: Uint8Array<ArrayBuffer>,
 ): Promise<EncryptionContext> {
-  const salt = randomBytes(SALT_BYTES);
+  const salt = existingSalt ?? randomBytes(SALT_BYTES);
   const { aesKey, verifier } = await deriveSecrets(password, salt, iterations);
   return {
     aesKey,

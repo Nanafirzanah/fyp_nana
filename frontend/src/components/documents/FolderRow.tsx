@@ -3,7 +3,7 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuHandle,
 } from "../ui/ContextMenu";
-import { Pencil, Trash2, Folder, Move } from "lucide-react";
+import { Pencil, Trash2, Folder, Move, Lock, ShieldPlus } from "lucide-react";
 import { useRef } from "react";
 
 interface FolderRowProps {
@@ -12,6 +12,13 @@ interface FolderRowProps {
   onRename: (folder: FolderType) => void;
   onDelete: (folder: FolderType) => void;
   onMove: (folder: FolderType) => void;
+  /** Given only when the signed-in user may lock this folder (its creator). */
+  onLock?: (folder: FolderType) => void;
+  /**
+   * False for a locked folder that belongs to someone else (and the user is not an
+   * administrator): rename, move and delete are then hidden. The server enforces it too.
+   */
+  canManage?: boolean;
   selected?: boolean;
   onToggleSelect?: (folderId: string) => void;
 }
@@ -30,6 +37,8 @@ export default function FolderRow({
   onRename,
   onDelete,
   onMove,
+  onLock,
+  canManage = true,
   selected = false,
   onToggleSelect,
 }: FolderRowProps) {
@@ -40,22 +49,35 @@ export default function FolderRow({
       icon: <Folder size={14} />,
       onClick: () => onOpen(folder.folder_id),
     },
-    {
-      label: "Rename",
-      icon: <Pencil size={14} />,
-      onClick: () => onRename(folder),
-    },
-    {
-      label: "Move",
-      icon: <Move size={14} />,
-      onClick: () => onMove(folder),
-    },
-    {
-      label: "Delete",
-      icon: <Trash2 size={14} />,
-      onClick: () => onDelete(folder),
-      danger: true,
-    },
+    ...(onLock && !folder.is_locked
+      ? [
+          {
+            label: "Lock folder",
+            icon: <ShieldPlus size={14} />,
+            onClick: () => onLock(folder),
+          },
+        ]
+      : []),
+    ...(canManage
+      ? [
+          {
+            label: "Rename",
+            icon: <Pencil size={14} />,
+            onClick: () => onRename(folder),
+          },
+          {
+            label: "Move",
+            icon: <Move size={14} />,
+            onClick: () => onMove(folder),
+          },
+          {
+            label: "Delete",
+            icon: <Trash2 size={14} />,
+            onClick: () => onDelete(folder),
+            danger: true,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -67,7 +89,7 @@ export default function FolderRow({
         menuRef.current?.openAt(e.clientX, e.clientY);
       }}
     >
-      {onToggleSelect && (
+      {onToggleSelect && canManage && (
         <input
           type="checkbox"
           checked={selected}
@@ -84,8 +106,15 @@ export default function FolderRow({
 
       {/* Folder Info */}
       <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-slate-800 truncate">
-          {folder.name}
+        <p className="flex items-center gap-1.5 text-sm font-medium text-slate-800 truncate">
+          <span className="truncate">{folder.name}</span>
+          {folder.is_locked && (
+            <Lock
+              size={13}
+              className="flex-shrink-0 text-amber-600"
+              aria-label="Locked folder: its files need the folder password"
+            />
+          )}
         </p>
         <p className="text-xs text-slate-400 mt-0.5">
           Folder &middot; {formatDate(folder.created_at)}

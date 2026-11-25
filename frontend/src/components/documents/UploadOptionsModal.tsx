@@ -34,6 +34,8 @@ interface UploadOptionsModalProps {
   /** password is null for a normal (unlocked) upload */
   onConfirm: (password: string | null) => void;
   onClose: () => void;
+  /** Set when uploading into a locked folder: files must be locked with the folder password. */
+  lockedFolderName?: string;
 }
 
 function formatBytes(bytes: number): string {
@@ -102,11 +104,15 @@ export default function UploadOptionsModal({
   items,
   onConfirm,
   onClose,
+  lockedFolderName,
 }: UploadOptionsModalProps) {
   const [step, setStep] = useState<"options" | "confirm-unlocked" | "security">(
     "options",
   );
-  const [lockEnabled, setLockEnabled] = useState(false);
+  const inLockedFolder = lockedFolderName !== undefined;
+  const [lockChosen, setLockEnabled] = useState(false);
+  // A locked folder only takes locked files, so the tick cannot be removed.
+  const lockEnabled = inLockedFolder || lockChosen;
 
   const topFolder = singleTopFolder(items);
   const totalBytes = items.reduce((sum, i) => sum + i.file.size, 0);
@@ -181,6 +187,7 @@ export default function UploadOptionsModal({
               <input
                 type="checkbox"
                 checked={lockEnabled}
+                disabled={inLockedFolder}
                 onChange={(e) => setLockEnabled(e.target.checked)}
                 className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-300"
               />
@@ -189,7 +196,9 @@ export default function UploadOptionsModal({
                   Lock Files
                 </span>
                 <span className="block text-xs text-slate-500">
-                  File will be protected and encrypted before upload in cloud.
+                  {inLockedFolder
+                    ? `"${lockedFolderName}" is a locked folder: files must be locked with the folder password.`
+                    : "File will be protected and encrypted before upload in cloud."}
                 </span>
               </span>
             </label>
@@ -270,6 +279,14 @@ export default function UploadOptionsModal({
           <SecurityOptions
             onDone={(password) => onConfirm(password)}
             onBack={() => setStep("options")}
+            intro={
+              inLockedFolder ? (
+                <p className="mb-4 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  Enter the password of the folder &quot;{lockedFolderName}&quot;. It
+                  must be the same password as the other files in it.
+                </p>
+              ) : undefined
+            }
           />
         )}
       </div>
