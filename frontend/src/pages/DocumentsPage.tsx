@@ -7,7 +7,6 @@ import {
   FolderPlus,
   ChevronRight,
   AlertCircle,
-  Send,
   Search,
   X,
 } from "lucide-react";
@@ -15,20 +14,64 @@ import type { Document, Folder, EmployeeProfile, MoveTarget } from "../types";
 import {
   listDocuments,
   uploadDocument,
+  uploadLockedDocument,
   renameDocument,
   deleteDocument,
   getDownloadUrl,
+  getViewUrl,
+  lockDocument,
+  scanDocument,
 } from "../api/documentsApi";
 import {
   listFolders,
   createFolder,
   renameFolder,
   deleteFolder,
+  getLockPlan,
+  lockFolder as lockFolderApi,
 } from "../api/foldersApi";
 import ContentList from "../components/documents/ContentList";
 import UploadZone from "../components/documents/UploadZone";
 import RenameModal from "../components/documents/RenameModal";
+import UploadOptionsModal from "../components/documents/UploadOptionsModal";
+import UnlockModal from "../components/documents/UnlockModal";
+import PreviewModal from "../components/documents/PreviewModal";
+import LockFileModal from "../components/documents/LockFileModal";
+import LockFolderModal, {
+  type LockFolderProgress,
+} from "../components/documents/LockFolderModal";
+import VirusWarningModal from "../components/documents/VirusWarningModal";
+import {
+  base64ToBytes,
+  createEncryptionContext,
+  encryptWithContext,
+  MAX_LOCKED_FILE_BYTES,
+  type EncryptionContext,
+} from "../crypto/lockCrypto";
+import {
+  unlockAndDecrypt,
+  unlockWithSecrets,
+  type UnlockSecrets,
+} from "../crypto/unlockFile";
+import { lockedFolderAt, usesFolderLock } from "../utils/folderLocks";
+import { saveBlob } from "../utils/saveBlob";
+import {
+  mimeForPreview,
+  previewKind,
+  truncateForPreview,
+  type PreviewKind,
+} from "../utils/preview";
+import {
+  displayPath,
+  ensureFolderPath,
+  runPool,
+  singleTopFolder,
+  type FolderApi,
+  type FolderCache,
+  type UploadItem,
+} from "../utils/uploadItems";
 import ConfirmModal from "../components/ui/ConfirmModal";
+import SuccessDialog from "../components/ui/SuccessDialog";
 import { toast } from "sonner";
 import SkeletonRow from "../components/documents/SkeletonRow";
 import MoveModal from "../components/documents/MoveModal";
@@ -36,35 +79,84 @@ import MoveModal from "../components/documents/MoveModal";
 interface DocumentsPageProps {
   profile: EmployeeProfile;
   idToken: string;
-  onAskAI?: (prompt: string) => void;
-  onSummarize: (document: Document) => void;
 }
 
 interface BreadcrumbEntry {
   folderId: string;
   folderName: string;
+  /** The folder record, so a locked folder (and its public salt) is known inside it. */
+  folder?: Folder;
 }
+
+// Files uploaded at the same time. Each upload is several round trips to AWS,
+// so a few in parallel is much faster than one after another.
+const UPLOAD_PARALLELISM = 4;
 
 type ActionTarget =
   | { type: "folder"; item: Folder }
   | { type: "file"; item: Document };
 
+// A refusal (403) carries a reason from the server, such as "only the owner of a
+// locked file can ..."; show it instead of the generic message.
+function failureMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.startsWith("403:")) {
+    return err.message.slice(4).trim() || fallback;
+  }
+  return fallback;
+}
+
+// "422: A virus was found in this file (Eicar-Test-Signature). ..." -> " (Eicar-Test-Signature)"
+function virusName(message: string): string {
+  const match = message.match(/\(([^)]+)\)/);
+  return match ? ` (${match[1]})` : "";
+}
+
 export default function DocumentsPage({
   profile,
   idToken,
-  onAskAI,
-  onSummarize,
 }: DocumentsPageProps) {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [files, setFiles] = useState<Document[]>([]);
-  const [loading, setLoading] = useState(true);
+  // The list is "loading" until the data for the current folder has arrived.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [pendingUpload, setPendingUpload] = useState<UploadItem[] | null>(
+    null,
+  );
+  const [unlockTarget, setUnlockTarget] = useState<Document | null>(null);
+  const [lockTarget, setLockTarget] = useState<Document | null>(null);
+  const [lockFolderTarget, setLockFolderTarget] = useState<Folder | null>(null);
+  // Keys of locked folders opened in this session (by the folder's public salt), so the
+  // folder password is typed and stretched once, not for every file. Memory only.
+  const folderSecretsRef = useRef(new Map<string, UnlockSecrets>());
+  const [unlockPurpose, setUnlockPurpose] = useState<"download" | "view">(
+    "download",
+  );
+  const [preview, setPreview] = useState<{
+    doc: Document;
+    kind: PreviewKind;
+    url?: string;
+    text?: string;
+    truncated?: boolean;
+    /** set when the file was decrypted in the browser */
+    blob?: Blob;
+  } | null>(null);
+  // Revokes the blob URL of a decrypted preview (see closePreview).
+  const previewRevokeRef = useRef<(() => void) | null>(null);
+  const [successDialog, setSuccessDialog] = useState<{
+    message: string;
+    detail?: string;
+  } | null>(null);
   const [folderStack, setFolderStack] = useState<BreadcrumbEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<ActionTarget | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ActionTarget | null>(null);
+  const [virusWarning, setVirusWarning] = useState<{
+    doc: Document;
+    signature: string;
+    purpose: "download" | "view";
+  } | null>(null);
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
-  const [aiPrompt, setAiPrompt] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchLoading, setSearchLoading] = useState(false);
@@ -83,6 +175,9 @@ export default function DocumentsPage({
   const currentFolderId = folderStack.at(-1)?.folderId ?? null;
   const currentFolderName = folderStack.at(-1)?.folderName ?? "";
   const isInsideFolder = folderStack.length > 0;
+  // The locked folder the user is in (or below), if any: uploads here must be locked.
+  const stackFolders = folderStack.flatMap((e) => (e.folder ? [e.folder] : []));
+  const lockedFolder = lockedFolderAt(currentFolderId, stackFolders);
   const totalItems = folders.length + files.length;
   const searchActive = searchOpen && searchQuery.trim().length > 0;
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -116,7 +211,11 @@ export default function DocumentsPage({
     while (currentId) {
       const folder = folderList.find((f) => f.folder_id === currentId);
       if (!folder) break;
-      chain.unshift({ folderId: folder.folder_id, folderName: folder.name });
+      chain.unshift({
+        folderId: folder.folder_id,
+        folderName: folder.name,
+        folder,
+      });
       currentId = folder.parent_folder_id;
     }
     return chain;
@@ -124,23 +223,29 @@ export default function DocumentsPage({
 
   // DATA LOADING
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [foldersData, filesData] = await Promise.all([
+  const dataKey = `${idToken}|${currentFolderId ?? ""}`;
+  const loading = loadedKey !== dataKey;
+
+  // State is only set in the promise callbacks, never directly in the effect below;
+  // a reload after an action refreshes the list quietly.
+  const loadData = useCallback(
+    () =>
+      Promise.all([
         listFolders(idToken, currentFolderId ?? undefined),
         listDocuments(idToken, currentFolderId ?? undefined),
-      ]);
-      setFolders(foldersData.folders);
-      setFiles(filesData.files);
-    } catch (err) {
-      console.error(err);
-      setError("Failed to load doc. Try again");
-    } finally {
-      setLoading(false);
-    }
-  }, [idToken, currentFolderId]);
+      ])
+        .then(([foldersData, filesData]) => {
+          setFolders(foldersData.folders);
+          setFiles(filesData.files);
+          setError(null);
+        })
+        .catch((err) => {
+          console.error(err);
+          setError("Failed to load doc. Try again");
+        })
+        .finally(() => setLoadedKey(dataKey)),
+    [idToken, currentFolderId, dataKey],
+  );
 
   useEffect(() => {
     void loadData();
@@ -152,7 +257,7 @@ export default function DocumentsPage({
     const folder = folders.find((f) => f.folder_id === folderId);
     setFolderStack((prev) => [
       ...prev,
-      { folderId, folderName: folder?.name ?? "" },
+      { folderId, folderName: folder?.name ?? "", folder },
     ]);
   }
 
@@ -289,55 +394,193 @@ export default function DocumentsPage({
 
   // UPLOAD
 
-  async function handleUpload(selectedFiles: File[]) {
-    setUploading(true);
-    const id = toast.loading(
-      selectedFiles.length > 1
-        ? `Uploading ${selectedFiles.length} files...`
-        : "Uploading file...",
-    );
-    const failed: { name: string; reason: string }[] = [];
-    let succeededCount = 0;
+  // Picking files or a folder only opens the options dialog; the upload starts from there.
+  function handleUpload(items: UploadItem[]) {
+    setPendingUpload(items);
+  }
 
-    for (const file of selectedFiles) {
+  // password === null: normal upload. Otherwise each file is encrypted in the
+  // browser first and only ciphertext + verifier are sent.
+  // Items that came from a folder are uploaded into a recreated folder tree
+  // under the folder the user is currently in.
+  async function startUpload(items: UploadItem[], password: string | null) {
+    setPendingUpload(null);
+    setUploading(true);
+    const total = items.length;
+    const topFolder = singleTopFolder(items);
+    const verb = password ? "Encrypting and uploading" : "Uploading";
+    const id = toast.loading(
+      total > 1 ? `${verb} ${total} files...` : `${verb} file...`,
+    );
+
+    // 1. Create the folders first, one path at a time (cheap: new folders are
+    //    created without listing, existing ones are reused).
+    const folderApi: FolderApi = {
+      list: async (parentId) => (await listFolders(idToken, parentId)).folders,
+      create: (name, parentId) => createFolder(idToken, name, parentId),
+    };
+    const folderCache: FolderCache = new Map();
+    const folderIds = new Map<string, string | undefined>();
+    const brokenPaths = new Set<string>();
+    let foldersCreated = 0;
+    for (const key of new Set(items.map((i) => i.folderPath.join("/")))) {
       try {
-        await uploadDocument(idToken, file, currentFolderId ?? undefined);
-        succeededCount++;
+        folderIds.set(
+          key,
+          await ensureFolderPath(
+            key ? key.split("/") : [],
+            currentFolderId ?? undefined,
+            folderApi,
+            folderCache,
+            () => foldersCreated++,
+          ),
+        );
       } catch (err) {
         console.error(err);
-        const message = err instanceof Error ? err.message : "";
-        failed.push({
-          name: file.name,
-          reason: message.startsWith("413")
-            ? "exceeds the 50MB upload limit"
-            : "upload failed",
-        });
+        brokenPaths.add(key);
       }
     }
 
-    if (succeededCount > 0) {
+    // 2. Derive the encryption key once for the whole batch.
+    let context: EncryptionContext | null = null;
+    if (password) {
+      try {
+        // In a locked folder every file uses the folder's salt and iteration count.
+        const folderKdf = lockedFolder?.lock_kdf;
+        context = await createEncryptionContext(
+          password,
+          folderKdf?.iterations,
+          folderKdf ? base64ToBytes(folderKdf.salt) : undefined,
+        );
+      } catch (err) {
+        console.error(err);
+        toast.error("Encryption failed. Try again.", { id });
+        setUploading(false);
+        return;
+      }
+    }
+
+    // 3. Upload, a few files at a time.
+    let finished = 0;
+    const results = await runPool(items, UPLOAD_PARALLELISM, async (item) => {
+      const key = item.folderPath.join("/");
+      if (brokenPaths.has(key)) throw new Error("folder-failed");
+      const targetFolderId = folderIds.get(key);
+      let notFullyScanned: boolean;
+      if (context) {
+        // The server cannot read a locked file afterwards, so the original is
+        // scanned first; the receipt proves the scan at upload.
+        const receipt = await scanDocument(idToken, item.file);
+        notFullyScanned = receipt.result === "not_fully_scanned";
+        const encrypted = await encryptWithContext(
+          context,
+          new Uint8Array(await item.file.arrayBuffer()),
+        );
+        await uploadLockedDocument(
+          idToken,
+          item.file,
+          encrypted,
+          receipt.scan_id,
+          targetFolderId,
+        );
+      } else {
+        const uploaded = await uploadDocument(idToken, item.file, targetFolderId);
+        notFullyScanned = uploaded.scan_result === "not_fully_scanned";
+      }
+      finished++;
+      if (total > 1) {
+        toast.loading(`${verb} ${finished} of ${total}...`, { id });
+      }
+      return { notFullyScanned };
+    });
+
+    const failed: { name: string; reason: string }[] = [];
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") return;
+      console.error(result.reason);
+      const message =
+        result.reason instanceof Error ? result.reason.message : "";
+      failed.push({
+        name: displayPath(items[index]),
+        reason:
+          message === "folder-failed"
+            ? "could not create its folder"
+            : /^(403|409|429)/.test(message)
+              ? message.replace(/^\d{3}:\s*/, "").replace(/\.$/, "").toLowerCase()
+              : message.startsWith("422")
+              ? `a virus was found${virusName(message)}`
+              : message.includes("virus scanner")
+                ? "the virus scanner is not available"
+                : message.startsWith("413")
+                  ? password
+                    ? "exceeds the 25MB limit for locked files"
+                    : "exceeds the 50MB upload limit"
+                  : "upload failed",
+      });
+    });
+    const unscanned = results.flatMap((result, index) =>
+      result.status === "fulfilled" && result.value.notFullyScanned
+        ? [displayPath(items[index])]
+        : [],
+    );
+    const succeededCount = total - failed.length;
+
+    if (succeededCount > 0 || foldersCreated > 0) {
       await loadData();
     }
 
+    const filesWord = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
+    const foldersNote =
+      foldersCreated > 0
+        ? ` in ${foldersCreated} new ${foldersCreated === 1 ? "folder" : "folders"}`
+        : "";
+
     if (failed.length === 0) {
       toast.success(
-        selectedFiles.length > 1
-          ? `${selectedFiles.length} files uploaded`
-          : "File uploaded",
+        password
+          ? `${filesWord(total)} encrypted and uploaded${foldersNote}`
+          : `${filesWord(total)} uploaded${foldersNote}`,
         { id },
       );
+      setSuccessDialog({
+        message: topFolder
+          ? "Folder successfully uploaded."
+          : total > 1
+            ? `${total} files successfully uploaded.`
+            : "File successfully uploaded.",
+        detail: topFolder
+          ? `${topFolder}: ${filesWord(total)}${foldersNote}`
+          : total === 1
+            ? items[0].file.name
+            : undefined,
+      });
     } else if (succeededCount > 0) {
       toast.success(
-        `${succeededCount} of ${selectedFiles.length} files uploaded`,
+        `${succeededCount} of ${total} files uploaded${foldersNote}`,
         { id },
       );
     } else {
       toast.dismiss(id);
     }
 
-    failed.forEach(({ name, reason }) => {
+    if (unscanned.length > 0) {
+      toast.warning(
+        unscanned.length === 1
+          ? `"${unscanned[0]}" has its own password, so the virus scanner could not look inside it.`
+          : `${unscanned.length} files have their own password, so the virus scanner could not look inside them.`,
+        { duration: 10000 },
+      );
+    }
+
+    const shown = failed.slice(0, 5);
+    shown.forEach(({ name, reason }) => {
       toast.error(`"${name}" not uploaded - ${reason}`);
     });
+    if (failed.length > shown.length) {
+      toast.error(
+        `${failed.length - shown.length} more files were not uploaded`,
+      );
+    }
 
     setUploading(false);
   }
@@ -372,7 +615,7 @@ export default function DocumentsPage({
       toast.success("Renamed successfully");
     } catch (err) {
       console.error(err);
-      toast.error("Rename failed. Try again");
+      toast.error(failureMessage(err, "Rename failed. Try again"));
     }
   }
 
@@ -402,20 +645,335 @@ export default function DocumentsPage({
       );
     } catch (err) {
       console.error(err);
-      toast.error("Delete failed. Try again.", { id });
+      toast.error(failureMessage(err, "Delete failed. Try again."), { id });
     }
   }
 
   // DOWNLOAD
 
-  async function handleDownload(doc: Document) {
+  // A locked file asks for its password, unless it is in a locked folder that was
+  // already opened in this session (the folder key is kept in memory).
+  async function startUnlock(doc: Document, purpose: "download" | "view") {
+    const secrets = doc.lock_kdf
+      ? folderSecretsRef.current.get(doc.lock_kdf.salt)
+      : undefined;
+    if (secrets) {
+      try {
+        const { blob, filename } = await unlockWithSecrets(idToken, doc, secrets);
+        await finishUnlocked(doc, purpose, blob, filename);
+        return;
+      } catch (err) {
+        console.error(err);
+        const message = err instanceof Error ? err.message : "";
+        if (/^(403|429)/.test(message)) {
+          // The password no longer fits, or the folder is locked out: ask again.
+          folderSecretsRef.current.delete(doc.lock_kdf!.salt);
+          if (message.startsWith("429")) {
+            toast.error(message.replace(/^\d{3}:\s*/, ""));
+            return;
+          }
+        } else {
+          toast.error("Could not open the file. Try again.");
+          return;
+        }
+      }
+    }
+    setUnlockPurpose(purpose);
+    setUnlockTarget(doc);
+  }
+
+  async function finishUnlocked(
+    doc: Document,
+    purpose: "download" | "view",
+    blob: Blob,
+    filename: string,
+  ) {
+    if (purpose === "view") {
+      await showDecryptedPreview(doc, blob);
+      return;
+    }
+    saveBlob(blob, filename);
+    toast.success("File decrypted and downloaded", {
+      description: filename,
+      duration: 8000,
+    });
+    setSuccessDialog({
+      message: "File successfully downloaded.",
+      detail: filename,
+    });
+  }
+
+  async function handleDownload(doc: Document, allowInfected = false) {
+    if (doc.is_locked) {
+      await startUnlock(doc, "download");
+      return;
+    }
+    const id = toast.loading("Scanning the file for viruses...");
     try {
-      const { url } = await getDownloadUrl(idToken, doc.file_id);
-      window.open(url, "_blank", "noopener,noreferrer");
+      const response = await getDownloadUrl(idToken, doc.file_id, allowInfected);
+      toast.dismiss(id);
+      if (response.infected) {
+        setVirusWarning({
+          doc,
+          signature: response.signature ?? "a virus",
+          purpose: "download",
+        });
+        return;
+      }
+      window.open(response.url, "_blank", "noopener,noreferrer");
+      toast.success("Download started", { description: doc.display_name });
+      if (response.scan_result === "not_fully_scanned") {
+        toast.warning(
+          "This file has its own password, so the virus scanner could not look inside it.",
+          { duration: 10000 },
+        );
+      }
     } catch (err) {
       console.error(err);
-      toast.error("Download failed. Try again");
+      toast.error(
+        err instanceof Error && err.message.includes("virus scanner")
+          ? "The virus scanner is not available. Try again later."
+          : "Download failed. Try again",
+        { id },
+      );
     }
+  }
+
+  // LOCK AN EXISTING FILE
+
+  function handleLockRequest(doc: Document) {
+    if (doc.file_size > MAX_LOCKED_FILE_BYTES) {
+      toast.error(
+        `Files over ${MAX_LOCKED_FILE_BYTES / (1024 * 1024)}MB cannot be locked.`,
+      );
+      return;
+    }
+    setLockTarget(doc);
+  }
+
+  // Download the unprotected file, encrypt it here, and send the encrypted copy.
+  // Errors are thrown so the dialog can show them.
+  async function handleLockConfirm(password: string) {
+    if (!lockTarget) return;
+    const doc = lockTarget;
+    const found = await getDownloadUrl(idToken, doc.file_id);
+    if (found.infected || !found.url) {
+      throw new Error(
+        `A virus was found in this file (${found.signature ?? "unknown"}). The file was not locked.`,
+      );
+    }
+    const response = await fetch(found.url);
+    if (!response.ok) throw new Error("Could not read the file. Try again.");
+    const plaintext = new Uint8Array(await response.arrayBuffer());
+
+    const context = await createEncryptionContext(password);
+    const encrypted = await encryptWithContext(context, plaintext);
+    const result = await lockDocument(
+      idToken,
+      doc.file_id,
+      doc.display_name,
+      encrypted,
+    );
+
+    setLockTarget(null);
+    await loadData();
+    toast.success("File encrypted and locked", { description: doc.display_name });
+    if (!result.old_object_deleted) {
+      toast.warning(
+        "The file is locked, but the old unprotected copy could not be removed. Tell an administrator.",
+        { duration: 12000 },
+      );
+    }
+    setSuccessDialog({
+      message: "File successfully locked.",
+      detail: doc.display_name,
+    });
+  }
+
+  // VIEW
+
+  function closePreview() {
+    previewRevokeRef.current?.();
+    previewRevokeRef.current = null;
+    setPreview(null);
+  }
+
+  // Free any decrypted preview if the page is left while it is open.
+  useEffect(() => () => previewRevokeRef.current?.(), []);
+
+  async function handleView(doc: Document, allowInfected = false) {
+    const kind = previewKind(doc.display_name);
+    if (!kind) {
+      toast.info(
+        "Preview is not available for this file type. Download it instead.",
+      );
+      return;
+    }
+    if (doc.is_locked) {
+      await startUnlock(doc, "view");
+      return;
+    }
+    const id = toast.loading("Scanning the file for viruses...");
+    try {
+      const response = await getViewUrl(idToken, doc.file_id, allowInfected);
+      if (response.infected || !response.url) {
+        toast.dismiss(id);
+        setVirusWarning({
+          doc,
+          signature: response.signature ?? "a virus",
+          purpose: "view",
+        });
+        return;
+      }
+      const url = response.url;
+      if (kind === "text" || kind === "csv") {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error("fetch failed");
+        const { text, truncated } = truncateForPreview(await response.text());
+        setPreview({ doc, kind, text, truncated });
+      } else {
+        setPreview({ doc, kind, url });
+      }
+      toast.dismiss(id);
+    } catch (err) {
+      console.error(err);
+      toast.error(
+        err instanceof Error && err.message.includes("virus scanner")
+          ? "The virus scanner is not available. Try again later."
+          : "Could not open the preview. Try again.",
+        { id },
+      );
+    }
+  }
+
+  // The decrypted file never leaves the browser: pdf/images use a temporary
+  // blob URL (revoked on close), text is read straight from the blob.
+  async function showDecryptedPreview(doc: Document, blob: Blob) {
+    const kind = previewKind(doc.display_name);
+    if (!kind) return;
+    if (kind === "text" || kind === "csv") {
+      const { text, truncated } = truncateForPreview(await blob.text());
+      setPreview({ doc, kind, text, truncated, blob });
+      return;
+    }
+    const typed = new Blob([blob], { type: mimeForPreview(doc.display_name) });
+    const url = URL.createObjectURL(typed);
+    previewRevokeRef.current = () => URL.revokeObjectURL(url);
+    setPreview({ doc, kind, url, blob });
+  }
+
+  function handlePreviewDownload() {
+    if (!preview) return;
+    if (preview.blob) {
+      saveBlob(preview.blob, preview.doc.display_name);
+    } else {
+      void handleDownload(preview.doc);
+    }
+  }
+
+  // Called by the unlock dialog; errors are shown inside the dialog.
+  async function handleUnlock(password: string) {
+    if (!unlockTarget) return;
+    const { blob, filename, secrets } = await unlockAndDecrypt(
+      idToken,
+      unlockTarget,
+      password,
+    );
+    // A file of a locked folder: keep the key, so the next file opens without the password.
+    const knownFolders = [...stackFolders, ...folders, ...allFolders];
+    if (knownFolders.some((f) => f.is_locked && usesFolderLock(unlockTarget, f))) {
+      folderSecretsRef.current.set(unlockTarget.lock_kdf!.salt, secrets);
+    }
+    const doc = unlockTarget;
+    setUnlockTarget(null);
+    await finishUnlocked(doc, unlockPurpose, blob, filename);
+  }
+
+  // LOCK A FOLDER
+
+  // Plan, lock every file with the folder password, then finish. The folder is only
+  // marked locked once nothing unlocked is left in it, so a failure half way leaves an
+  // ordinary folder (the files already locked keep the password).
+  async function handleLockFolderConfirm(
+    password: string,
+    onProgress: (progress: LockFolderProgress) => void,
+  ) {
+    if (!lockFolderTarget) return;
+    const folder = lockFolderTarget;
+    const plan = await getLockPlan(idToken, folder.folder_id);
+    const context = await createEncryptionContext(password);
+
+    let done = 0;
+    onProgress({ done, total: plan.files.length });
+    const results = await runPool(plan.files, UPLOAD_PARALLELISM, async (file) => {
+      const found = await getDownloadUrl(idToken, file.file_id);
+      if (found.infected || !found.url) {
+        throw new Error(
+          `${file.display_name}: a virus was found${found.signature ? ` (${found.signature})` : ""}`,
+        );
+      }
+      const response = await fetch(found.url);
+      if (!response.ok) throw new Error(`${file.display_name}: could not be read`);
+      const plaintext = new Uint8Array(await response.arrayBuffer());
+      const encrypted = await encryptWithContext(context, plaintext);
+      const result = await lockDocument(
+        idToken,
+        file.file_id,
+        file.display_name,
+        encrypted,
+      );
+      done++;
+      onProgress({ done, total: plan.files.length });
+      return result;
+    });
+
+    const failed = results.filter((r) => r.status === "rejected");
+    if (failed.length > 0) {
+      const first = (failed[0] as PromiseRejectedResult).reason;
+      throw new Error(
+        `${failed.length} of ${plan.files.length} file(s) could not be locked` +
+          (first instanceof Error && first.message
+            ? ` (${first.message.replace(/^\d{3}:\s*/, "")})`
+            : "") +
+          ". The folder was not locked; the files that were locked keep this password, so try again with the same password.",
+      );
+    }
+
+    await lockFolderApi(
+      idToken,
+      folder.folder_id,
+      context.verifier,
+      context.params.salt,
+      context.params.iterations,
+    );
+
+    // The folder is open in this session: no need to ask for its password again.
+    folderSecretsRef.current.set(context.params.salt, {
+      aesKey: context.aesKey,
+      verifier: context.verifier,
+    });
+    setAllFolders([]);
+    setLockFolderTarget(null);
+    await loadData();
+    const leftOpen = results.some(
+      (r) => r.status === "fulfilled" && !r.value.old_object_deleted,
+    );
+    toast.success("Folder locked", {
+      description:
+        plan.files.length === 0 && plan.already_locked === 0
+          ? folder.name
+          : `${folder.name}: ${plan.files.length} file(s) encrypted` +
+            (plan.already_locked > 0
+              ? `, ${plan.already_locked} already had their own password`
+              : ""),
+    });
+    if (leftOpen) {
+      toast.warning(
+        "The folder is locked, but some old unprotected copies could not be removed. Tell an administrator.",
+        { duration: 12000 },
+      );
+    }
+    setSuccessDialog({ message: "Folder successfully locked.", detail: folder.name });
   }
 
   // RENDER
@@ -429,7 +987,7 @@ export default function DocumentsPage({
             <div className="flex items-center gap-1.5 text-xs text-slate-400 mb-1">
               <button
                 onClick={handleGoRoot}
-                className={`transition-colors ${isInsideFolder ? "hover:text-indigo-600 cursor-pointer" : "text-slate-500 font-medium pointer-events-none"}`}
+                className={`transition-colors ${isInsideFolder ? "hover:text-blue-600 cursor-pointer" : "text-slate-500 font-medium pointer-events-none"}`}
               >
                 Documents
               </button>
@@ -445,7 +1003,7 @@ export default function DocumentsPage({
                         ? handleBreadcrumbNav(index)
                         : undefined
                     }
-                    className={`transition-colors ${index < folderStack.length - 1 ? "hover:text-indigo-600 cursor-pointer" : "text-slate-600 font-medium pointer-events-none"}`}
+                    className={`transition-colors ${index < folderStack.length - 1 ? "hover:text-blue-600 cursor-pointer" : "text-slate-600 font-medium pointer-events-none"}`}
                   >
                     {entry.folderName}
                   </button>
@@ -463,40 +1021,12 @@ export default function DocumentsPage({
           {/* New Folder */}
           <button
             onClick={() => setCreateFolderOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-600 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-300"
+            className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-600 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-300"
           >
             <FolderPlus size={15} aria-hidden="true" />
             <span className="hidden sm:inline">New Folder</span>
           </button>
         </div>
-        {onAskAI && (
-          <div className="flex gap-2 mb-4">
-            <input
-              value={aiPrompt}
-              onChange={(e) => setAiPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && aiPrompt.trim()) {
-                  onAskAI(aiPrompt.trim());
-                  setAiPrompt("");
-                }
-              }}
-              placeholder="Ask AI about your documents..."
-              className="flex-1 text-sm px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-300"
-            />
-            <button
-              onClick={() => {
-                if (aiPrompt.trim()) {
-                  onAskAI(aiPrompt.trim());
-                  setAiPrompt("");
-                }
-              }}
-              disabled={!aiPrompt.trim()}
-              className="px-3 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-40 transition-colors"
-            >
-              <Send size={15} />
-            </button>
-          </div>
-        )}
         {/* Error Banner */}
         {error && (
           <div className="flex items-center gap-2.5 px-4 py-3 mb-4 rounded-lg bg-red-50 border border-red-200 text-red-700">
@@ -523,20 +1053,20 @@ export default function DocumentsPage({
         <div ref={contentListRef}>
           {/* Indicator Bar */}
           {selectedCount > 0 && (
-            <div className="flex items-center justify-between px-4 py-2 mb-4 rounded-lg bg-indigo-50 border border-indigo-100">
-              <span className="text-sm text-indigo-700 font-medium">
+            <div className="flex items-center justify-between px-4 py-2 mb-4 rounded-lg bg-blue-50 border border-blue-100">
+              <span className="text-sm text-blue-700 font-medium">
                 {selectedCount} selected
               </span>
               <div className="flex items-center gap-3">
                 <button
                   onClick={handleMoveSelected}
-                  className="text-xs text-indigo-600 hover:text-indigo-800 font-medium cursor-pointer"
+                  className="text-xs text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
                 >
                   Move
                 </button>
                 <button
                   onClick={clearSelection}
-                  className="text-xs text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
+                  className="text-xs text-blue-600 hover:text-blue-800 underline cursor-pointer"
                 >
                   Clear
                 </button>
@@ -557,7 +1087,7 @@ export default function DocumentsPage({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search folders & files.."
-                    className="flex-1 text-sm px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-300"
+                    className="flex-1 text-sm px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-300"
                   />
                   <button
                     onClick={handleSearchClose}
@@ -574,7 +1104,7 @@ export default function DocumentsPage({
                   </span>
                   <button
                     onClick={handleSearchOpen}
-                    className="text-slate-400 hover:text-indigo-600"
+                    className="text-slate-400 hover:text-blue-600"
                     aria-label="Search folders & files"
                   >
                     <Search size={16} />
@@ -603,6 +1133,12 @@ export default function DocumentsPage({
                   setDeleteTarget({ type: "folder", item: folder })
                 }
                 onFileDownload={handleDownload}
+                onFileView={handleView}
+                onFileLock={handleLockRequest}
+                onFolderLock={setLockFolderTarget}
+                insideLockedFolder={!!lockedFolder && !searchActive}
+                currentUserEmail={profile.email}
+                isAdmin={profile.role === "system_admin"}
                 onFileRename={(file) =>
                   setRenameTarget({ type: "file", item: file })
                 }
@@ -616,12 +1152,88 @@ export default function DocumentsPage({
                 selectedFolderIds={selectedFolderIds}
                 onToggleFileSelect={handleToggleFileSelect}
                 onToggleFolderSelect={handleToggleFolderSelect}
-                onFileSummarize={onSummarize}
               />
             )}
           </div>
         </div>
       </div>
+
+      {/* Upload options (normal or password-locked) */}
+      {pendingUpload && (
+        <UploadOptionsModal
+          items={pendingUpload}
+          onConfirm={(password) => startUpload(pendingUpload, password)}
+          onClose={() => setPendingUpload(null)}
+          lockedFolderName={lockedFolder?.name}
+        />
+      )}
+
+      {/* Lock a whole folder */}
+      {lockFolderTarget && (
+        <LockFolderModal
+          folder={lockFolderTarget}
+          onConfirm={handleLockFolderConfirm}
+          onClose={() => setLockFolderTarget(null)}
+        />
+      )}
+
+      {/* Success confirmation (upload / locked download) */}
+      {successDialog && (
+        <SuccessDialog
+          message={successDialog.message}
+          detail={successDialog.detail}
+          onClose={() => setSuccessDialog(null)}
+        />
+      )}
+
+      {/* Lock an existing file */}
+      {lockTarget && (
+        <LockFileModal
+          document={lockTarget}
+          onConfirm={handleLockConfirm}
+          onClose={() => setLockTarget(null)}
+        />
+      )}
+
+      {/* File preview */}
+      {preview && (
+        <PreviewModal
+          document={preview.doc}
+          kind={preview.kind}
+          url={preview.url}
+          text={preview.text}
+          truncated={preview.truncated}
+          decrypted={!!preview.blob}
+          onDownload={handlePreviewDownload}
+          onClose={closePreview}
+        />
+      )}
+
+      {/* ClamAV found a virus in an unlocked file: continue or cancel */}
+      {virusWarning && (
+        <VirusWarningModal
+          fileName={virusWarning.doc.display_name}
+          signature={virusWarning.signature}
+          purpose={virusWarning.purpose}
+          onCancel={() => setVirusWarning(null)}
+          onContinue={() => {
+            const { doc, purpose } = virusWarning;
+            setVirusWarning(null);
+            if (purpose === "download") void handleDownload(doc, true);
+            else void handleView(doc, true);
+          }}
+        />
+      )}
+
+      {/* Password prompt for a locked file */}
+      {unlockTarget && (
+        <UnlockModal
+          document={unlockTarget}
+          purpose={unlockPurpose}
+          onUnlock={handleUnlock}
+          onClose={() => setUnlockTarget(null)}
+        />
+      )}
 
       {/* Create Folder Modal */}
       {createFolderOpen && (

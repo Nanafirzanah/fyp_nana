@@ -136,10 +136,10 @@ def send_reset(body: SendResetRequest, request: Request):
             {
                 "from": config.RESEND_FROM_EMAIL,
                 "to": body.personal_email,
-                "subject": "DocuVault - Password Reset Request",
+                "subject": "SafeFile - Password Reset Request",
                 "html": f"""
                 <p>Hello {profile.get("name", "")},</p>
-                <p>We received a request to reset your DocuVault password.</p>
+                <p>We received a request to reset your SafeFile password.</p>
                 <p><a href="{reset_link}">Click here to reset your password</a></p>
                 <p>This link expires in 30 minutes. If you did not request this, ignore this email.</p>
                 """,

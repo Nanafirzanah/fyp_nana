@@ -2,6 +2,7 @@ import { FolderOpen } from "lucide-react";
 import type { Document, Folder } from "../../types";
 import FolderRow from "./FolderRow";
 import FileRow from "./FileRow";
+import { canManageFolder } from "../../utils/folderLocks";
 
 interface ContentListProps {
   folders: Folder[];
@@ -11,6 +12,15 @@ interface ContentListProps {
   onFolderRename: (folder: Folder) => void;
   onFolderDelete: (folder: Folder) => void;
   onFileDownload: (document: Document) => void;
+  onFileView?: (document: Document) => void;
+  onFileLock?: (document: Document) => void;
+  onFolderLock?: (folder: Folder) => void;
+  /** The folder being shown is locked (or inside a locked folder): its files cannot be locked one by one. */
+  insideLockedFolder?: boolean;
+  /** Email of the signed-in user: only they can lock the files they uploaded. */
+  currentUserEmail?: string;
+  /** A system administrator may also rename, move and delete locked files. */
+  isAdmin?: boolean;
   onFileRename: (document: Document) => void;
   onFileDelete: (document: Document) => void;
   onFileOpen?: (document: Document) => void;
@@ -20,7 +30,6 @@ interface ContentListProps {
   onToggleFolderSelect?: (folderId: string) => void;
   onFileMove: (document: Document) => void;
   onFolderMove: (folder: Folder) => void;
-  onFileSummarize: (document: Document) => void;
 }
 
 export default function ContentList({
@@ -31,6 +40,12 @@ export default function ContentList({
   onFolderRename,
   onFolderDelete,
   onFileDownload,
+  onFileView,
+  onFileLock,
+  onFolderLock,
+  insideLockedFolder = false,
+  currentUserEmail,
+  isAdmin = false,
   onFileRename,
   onFileDelete,
   onFileOpen,
@@ -40,7 +55,6 @@ export default function ContentList({
   onToggleFolderSelect,
   onFileMove,
   onFolderMove,
-  onFileSummarize,
 }: ContentListProps) {
   const isEmpty = folders.length === 0 && files.length === 0;
 
@@ -73,6 +87,12 @@ export default function ContentList({
           onRename={onFolderRename}
           onDelete={onFolderDelete}
           onMove={onFolderMove}
+          onLock={
+            folder.created_by === currentUserEmail && !insideLockedFolder
+              ? onFolderLock
+              : undefined
+          }
+          canManage={canManageFolder(folder, currentUserEmail ?? "", isAdmin)}
           selected={selectedFolderIds?.has(folder.folder_id)}
           onToggleSelect={onToggleFolderSelect}
         />
@@ -93,11 +113,19 @@ export default function ContentList({
           key={file.file_id}
           document={file}
           onDownload={onFileDownload}
+          onView={onFileView}
+          onLock={
+            file.uploaded_by === currentUserEmail && !insideLockedFolder
+              ? onFileLock
+              : undefined
+          }
+          canManage={
+            !file.is_locked || isAdmin || file.uploaded_by === currentUserEmail
+          }
           onRename={onFileRename}
           onDelete={onFileDelete}
           onOpen={onFileOpen}
           onMove={onFileMove}
-          onSummarize={onFileSummarize}
           selected={selectedFileIds?.has(file.file_id)}
           onToggleSelect={onToggleFileSelect}
         />

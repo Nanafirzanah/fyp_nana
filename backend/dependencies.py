@@ -34,6 +34,29 @@ def get_current_user(authorization: str = Header(default=None)) -> dict:
         )
     return {"email": email, "claims": claims}
 
+def can_manage_locked(document: dict, employee: dict) -> bool:
+    """
+    Rename, delete and move of a locked file: only the person who uploaded it
+    (uploaded_by) and a system_admin may do this. An unlocked file has no such limit.
+    """
+    if not document.get("is_locked"):
+        return True
+    return (
+        employee.get("role") == "system_admin"
+        or document.get("uploaded_by") == employee["email"]
+    )
+
+
+def require_locked_access(document: dict, employee: dict, action: str) -> None:
+    if not can_manage_locked(document, employee):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Only the owner of a locked file or an administrator can {action} it."
+            ),
+        )
+
+
 def get_current_employee(current_user: dict = Depends(get_current_user)) -> dict:
     """
     Resolves the authenticated user's employee profile from Dynamo DB

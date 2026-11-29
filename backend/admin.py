@@ -14,6 +14,7 @@ from dynamodb_client import (
     update_employee_department,
     set_employee_status,
     get_audit_logs,
+    get_scan_logs,
 )
 
 router = APIRouter(prefix="/admin")
@@ -85,16 +86,16 @@ def register_employee(
             {
                 "from": config.RESEND_FROM_EMAIL,
                 "to": body.personal_email,
-                "subject": "Welcome to DocuVault - Your Account Details",
+                "subject": "Welcome to SafeFile - Your Account Details",
                 "html": f"""
                 <p>Hello {body.name},</p>
-                <p>Your DocuVault account has been created.</p>
+                <p>Your SafeFile account has been created.</p>
                 <p><strong>Login email:</strong> {body.email}</p>
                 <p><strong>Temporary Password:</strong> {body.temp_password}</p>
                 <p>Please log in and complete your account setup.
                 You will be prompted to set a new password on first login.</p>
                 <br/>
-                <p>Click <a href="https://fyp.dev-r.org">here</a> to login</p>
+                <p>Click <a href="{config.FRONTEND_URL}">here</a> to login</p>
                 <br/><br/>
                 <p>Best Regards</p>
                 <p>IT Admin</p>
@@ -214,3 +215,23 @@ def list_audit_log(
         logger.error("DynamoDB get audit logs failed: %s", e, exc_info=True)
         raise HTTPException(status_code=503, detail="Failed to retrieve audit log")
     return {"department": dept, "action": action, "logs": logs}
+
+
+@router.get("/scan-logs")
+def list_scan_logs(
+    department: str | None = Query(default=None),
+    result: str | None = Query(default=None),
+    limit: int = Query(default=200, le=1000),
+    _: dict = Depends(require_admin),
+):
+    """
+    ClamAV scan log (file, user, result, time, scan type), admin only.
+    result filters: clean, infected, not_fully_scanned.
+    """
+    dept = department.lower().strip() if department else None
+    try:
+        logs = get_scan_logs(department=dept, result=result or None, limit=limit)
+    except ClientError as e:
+        logger.error("DynamoDB get scan logs failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to retrieve scan log")
+    return {"department": dept, "result": result, "logs": logs}
