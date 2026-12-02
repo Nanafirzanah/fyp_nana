@@ -80,11 +80,12 @@ export async function getAuditLog(
 
 export async function getScanLog(
   idToken: string,
-  filters: { department?: string; result?: string } = {},
+  filters: { department?: string; result?: string; limit?: number } = {},
 ): Promise<ScanLogResponse> {
   const params = new URLSearchParams();
   if (filters.department) params.set("department", filters.department);
   if (filters.result) params.set("result", filters.result);
+  if (filters.limit) params.set("limit", String(filters.limit));
   const query = params.toString();
   const response = await fetch(
     `${getApiBaseUrl()}/admin/scan-logs${query ? `?${query}` : ""}`,

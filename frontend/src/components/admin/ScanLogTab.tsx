@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Download, RefreshCw } from "lucide-react";
+import { toast } from "sonner";
 import type { Employee, ScanLogEntry } from "../../types";
 import Skeleton from "../ui/Skeleton";
 import { getScanLog } from "../../api/adminApi";
+import { saveBlob } from "../../utils/saveBlob";
+import { scanLogsToCsv } from "../../utils/scanLogCsv";
+
+// The most entries the server returns in one request.
+const EXPORT_LIMIT = 1000;
 
 const RESULTS = [
   { value: "", label: "All Results" },
@@ -60,6 +66,7 @@ export default function ScanLogTab({ idToken, employees }: ScanLogTabProps) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [department, setDepartment] = useState("");
   const [result, setResult] = useState("");
+  const [isExporting, setIsExporting] = useState(false);
 
   const departments = useMemo(
     () => Array.from(new Set(employees.map((e) => e.department))).sort(),
@@ -87,6 +94,39 @@ export default function ScanLogTab({ idToken, employees }: ScanLogTabProps) {
       );
     } finally {
       setIsLoading(false);
+    }
+  }
+
+  // Downloads what the filters select (up to EXPORT_LIMIT entries), not just what is shown.
+  async function downloadCsv() {
+    setIsExporting(true);
+    try {
+      const data = await getScanLog(idToken, {
+        department: department || undefined,
+        result: result || undefined,
+        limit: EXPORT_LIMIT,
+      });
+      if (data.logs.length === 0) {
+        toast.info("There are no scan log entries to download.");
+        return;
+      }
+      // The BOM makes Excel read the file as UTF-8.
+      const csv = "﻿" + scanLogsToCsv(data.logs, nameByEmail);
+      const today = new Date().toISOString().slice(0, 10);
+      saveBlob(
+        new Blob([csv], { type: "text/csv;charset=utf-8" }),
+        `safefile-scan-log-${today}.csv`,
+      );
+      toast.success(
+        data.logs.length >= EXPORT_LIMIT
+          ? `Scan log downloaded (only the newest ${EXPORT_LIMIT} entries).`
+          : `Scan log downloaded: ${data.logs.length} entries.`,
+      );
+    } catch (err) {
+      console.error(err);
+      toast.error("Could not download the scan log. Try again.");
+    } finally {
+      setIsExporting(false);
     }
   }
 
@@ -134,6 +174,15 @@ export default function ScanLogTab({ idToken, employees }: ScanLogTabProps) {
               className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
             />
             Refresh
+          </button>
+          <button
+            type="button"
+            onClick={downloadCsv}
+            disabled={isExporting}
+            className="flex w-full items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 sm:w-auto"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {isExporting ? "Preparing..." : "Download CSV"}
           </button>
         </div>
       </div>
