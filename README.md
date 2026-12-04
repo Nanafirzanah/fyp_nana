@@ -278,6 +278,14 @@ docker build -t safefile-clamav clamav
 docker run -d --name safefile-clamav -p 127.0.0.1:3310:3310 safefile-clamav
 ```
 
+ClamAV keeps its own log of every scan, clean ones included, in Malaysian time. It records the
+time and the verdict (`OK` or `... FOUND`), not the file name (only the content is sent), so match
+it with the app's Scan Log by time:
+
+```bash
+docker logs safefile-clamav 2>&1 | grep instream
+```
+
 The first start downloads the virus database (a few minutes) and clamd needs about 1 GB of
 memory. Set `CLAMD_HOST` / `CLAMD_PORT` in `backend/.env` if clamd runs somewhere else. With
 the container running, `pytest` also runs `tests/test_clamd_live.py` (EICAR, a clean file and a

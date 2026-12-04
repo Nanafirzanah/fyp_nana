@@ -12,6 +12,9 @@ FROM clamav/clamav:stable
 # - AlertEncrypted*: a password-protected archive or document cannot be opened by
 #   ClamAV. With these on, clamd reports it as "Heuristics.Encrypted.*", which the
 #   backend treats as "allowed, but could not be fully scanned".
+# - LogClean: clamd writes a line for every scan, clean ones ("OK") as well as
+#   detections ("FOUND"), so its own log can be shown as evidence. A line has the time
+#   and the verdict but no file name: the backend sends only the content (INSTREAM).
 RUN sed -i \
       -e 's/^#StreamMaxLength .*/StreamMaxLength 60M/' \
       -e 's/^#MaxFileSize .*/MaxFileSize 60M/' \
@@ -19,5 +22,10 @@ RUN sed -i \
       -e 's/^#AlertEncrypted yes/AlertEncrypted yes/' \
       -e 's/^#AlertEncryptedArchive yes/AlertEncryptedArchive yes/' \
       -e 's/^#AlertEncryptedDoc yes/AlertEncryptedDoc yes/' \
+      -e 's/^#LogClean yes/LogClean yes/' \
       /etc/clamav/clamd.conf \
- && grep -E '^(StreamMaxLength|MaxFileSize|MaxScanSize|AlertEncrypted)' /etc/clamav/clamd.conf
+ && grep -E '^(StreamMaxLength|MaxFileSize|MaxScanSize|AlertEncrypted|LogClean)' /etc/clamav/clamd.conf
+
+# Malaysian time in the log, so its lines can be matched with the app's Scan Log.
+RUN apk add --no-cache tzdata
+ENV TZ=Asia/Kuala_Lumpur
