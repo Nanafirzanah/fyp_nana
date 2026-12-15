@@ -1,0 +1,34 @@
+# SafeFile on ONE EC2 instance: ClamAV + backend (Docker Compose).
+# cloudflared (the Cloudflare Tunnel) is installed on the EC2 host itself and forwards
+# to the backend on localhost:8000. ClamAV publishes no port at all; the backend reaches
+# it on the private Docker network. The backend port is bound to 127.0.0.1 only, so it
+# is not reachable from outside the machine. Steps: deploy/README.md
+#
+#   cp backend.env.example backend.env   # then fill it in (never commit it)
+#   docker compose up -d --build
+
+services:
+  clamav:
+    build: ../clamav
+    restart: unless-stopped
+    volumes:
+      # keep the virus signatures across restarts (no re-download every time)
+      - clamav-db:/var/lib/clamav
+
+  backend:
+    build: ../backend
+    restart: unless-stopped
+    env_file: backend.env
+    environment:
+      # inside the Docker network, ClamAV is reachable by its service name
+      CLAMD_HOST: clamav
+      CLAMD_PORT: "3310"
+    ports:
+      # loopback only: the tunnel on the host reaches it, the internet cannot
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      clamav:
+        condition: service_healthy
+
+volumes:
+  clamav-db:

@@ -1,0 +1,44 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SafeFileDynamoDB",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:BatchGetItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:ap-southeast-2:ACCOUNT_ID:table/Employees",
+        "arn:aws:dynamodb:ap-southeast-2:ACCOUNT_ID:table/Folders",
+        "arn:aws:dynamodb:ap-southeast-2:ACCOUNT_ID:table/Documents",
+        "arn:aws:dynamodb:ap-southeast-2:ACCOUNT_ID:table/AuditLog",
+        "arn:aws:dynamodb:ap-southeast-2:ACCOUNT_ID:table/FilePasswords",
+        "arn:aws:dynamodb:ap-southeast-2:ACCOUNT_ID:table/ScanLogs"
+      ]
+    },
+    {
+      "Sid": "SafeFileS3Objects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::BUCKET_NAME/*"
+    },
+    {
+      "Sid": "SafeFileCognitoAdmin",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:AdminCreateUser",
+        "cognito-idp:AdminDeleteUser",
+        "cognito-idp:AdminDisableUser",
+        "cognito-idp:AdminEnableUser",
+        "cognito-idp:AdminSetUserPassword"
+      ],
+      "Resource": "arn:aws:cognito-idp:ap-southeast-2:ACCOUNT_ID:userpool/USER_POOL_ID"
+    }
+  ]
+}

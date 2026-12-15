@@ -44,3 +44,7 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+# Deployment secrets and keys
+deploy/backend.env
+deploy/.env
+*.pem
