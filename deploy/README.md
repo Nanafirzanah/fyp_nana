@@ -108,26 +108,29 @@ Then build the frontend with `VITE_API_BASE_URL=https://api-fyp-nana.dev-r.org`.
 `.github/workflows/deploy.yml` runs on every push to `main` that touches `backend/`,
 `clamav/`, `deploy/` or the workflow itself: it runs the backend tests, builds the backend
 image, pushes it to GHCR (`ghcr.io/nanafirzanah/fyp_nana-backend`), then asks the instance
-through Systems Manager to `git pull`, `docker compose pull backend` and `up -d`, and waits
-until `/health` answers. No AWS key is stored in GitHub: the workflow signs in with OIDC.
+through Systems Manager to run `deploy/deploy.sh` (git pull, pull the image, restart,
+wait for `/health`, roll back if it fails).
 The frontend is built by Cloudflare Pages separately.
 
-One-time setup (AWS console):
+One-time setup:
 
-1. IAM > Identity providers > Add provider: OpenID Connect,
-   `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
-2. A policy `SafeFileDeployPolicy` that allows `ssm:SendCommand` on this instance and on the
-   document `AWS-RunShellScript`, plus `ssm:GetCommandInvocation` and
+1. AWS IAM > Policies > create `SafeFileDeployPolicy`: allow `ssm:SendCommand` on this
+   instance and on the document `AWS-RunShellScript`, plus `ssm:GetCommandInvocation` and
    `ssm:ListCommandInvocations`.
-3. A role `SafeFileGitHubDeployRole` (web identity, provider above, audience
-   `sts.amazonaws.com`) with that policy. Its trust policy must limit `sub` to
-   `repo:<owner>/<repo>:ref:refs/heads/main`.
-4. GitHub > Settings > Secrets and variables > Actions > **Variables**: `AWS_ROLE_ARN` (the
-   role ARN) and `EC2_INSTANCE_ID`.
-5. After the first run, GitHub > your profile > Packages > `fyp_nana-backend` > Package
+2. IAM > Users > create `safefile-github-deploy` (no console access), attach that policy,
+   then Security credentials > Create access key (use case: third-party service).
+3. GitHub > Settings > Secrets and variables > Actions: **Secrets** `AWS_ACCESS_KEY_ID` and
+   `AWS_SECRET_ACCESS_KEY` (paste the two values yourself, never share them), and **Variable**
+   `EC2_INSTANCE_ID`.
+4. After the first run, GitHub > your profile > Packages > `fyp_nana-backend` > Package
    settings > Change visibility > **Public**, so the instance can pull the image without a
    password (the image holds no secret: all settings come from `backend.env`). Then re-run
    the failed deploy job.
+
+The key can only run commands on this one instance, but that is still control of the
+machine: if it ever leaks, delete the key in IAM and create a new one. A failed test or build
+never reaches the instance, and `deploy.sh` goes back to the previous image if the new one
+is not healthy.
 
 To roll back, run the workflow again from an older commit, or on the instance set the image to an
 older tag (`...:<commit sha>`) in `docker-compose.yml` and `docker compose up -d`.
