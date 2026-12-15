@@ -16,6 +16,9 @@ services:
       - clamav-db:/var/lib/clamav
 
   backend:
+    # The pipeline builds this image on GitHub and the instance pulls it. "build" is only
+    # used when you build by hand (docker compose build backend).
+    image: ghcr.io/nanafirzanah/fyp_nana-backend:latest
     build: ../backend
     restart: unless-stopped
     env_file: backend.env

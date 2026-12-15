@@ -39,3 +39,19 @@ def scanning_is_clean(monkeypatch):
     monkeypatch.setattr(dynamodb_client, "create_scan_log", lambda **kw: {"scan_id": "log1", **kw})
     monkeypatch.setattr(dynamodb_client, "create_scan_receipt", lambda *a, **k: {"scan_id": "receipt1"})
     monkeypatch.setattr(dynamodb_client, "consume_scan_receipt", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_aws(monkeypatch):
+    """
+    Without this a test that forgets a fake quietly talks to the real tables whenever AWS
+    credentials exist (a developer's laptop) and fails only on a clean machine such as CI.
+    Every real boto3 call goes through this one method, so refusing it covers DynamoDB,
+    S3 and Cognito. (Signing a presigned URL is local and does not call it.)
+    """
+    import botocore.client
+
+    def refuse(self, operation_name, api_params):
+        raise AssertionError(f"a test reached the real AWS ({operation_name}); fake it")
+
+    monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", refuse)

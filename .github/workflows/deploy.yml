@@ -1,0 +1,120 @@
+name: Deploy backend to EC2
+
+# On every push to main that touches the backend, the ClamAV image or the deploy files:
+# test, build the backend image, push it to GHCR, then tell the EC2 instance (through
+# AWS Systems Manager, no open port and no SSH) to pull it and restart.
+# AWS access uses OIDC: no AWS key is stored in GitHub. Set up: deploy/README.md
+#
+# Repository variables needed (Settings > Secrets and variables > Actions > Variables):
+#   AWS_ROLE_ARN     the SafeFileGitHubDeployRole ARN
+#   EC2_INSTANCE_ID  the instance id (i-...)
+# The frontend is built by Cloudflare Pages on its own and is not part of this workflow.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "clamav/**"
+      - "deploy/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# Never run two deployments at the same time.
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - name: Install dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Run the backend tests
+        working-directory: backend
+        run: pytest -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image name (GHCR needs lower case)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/fyp_nana-backend" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Pull and restart on the instance
+        id: send
+        run: |
+          cat > params.json <<'EOF'
+          {"commands": [
+            "set -euo pipefail",
+            "sudo -u ec2-user -H bash -c 'cd /home/ec2-user/fyp_nana && git pull --ff-only && cd deploy && docker compose pull backend && docker compose build clamav && docker compose up -d && docker image prune -f'",
+            "for i in $(seq 1 30); do curl -fsS http://localhost:8000/health && exit 0; sleep 4; done; echo 'backend did not become healthy'; exit 1"
+          ]}
+          EOF
+          ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.EC2_INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy ${GITHUB_SHA}" \
+            --parameters file://params.json \
+            --query Command.CommandId --output text)
+          echo "command_id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the result
+        run: |
+          aws ssm wait command-executed \
+            --command-id "${{ steps.send.outputs.command_id }}" \
+            --instance-id "${{ vars.EC2_INSTANCE_ID }}"
+
+      - name: Show what the instance printed
+        if: always() && steps.send.outputs.command_id != ''
+        run: |
+          aws ssm get-command-invocation \
+            --command-id "${{ steps.send.outputs.command_id }}" \
+            --instance-id "${{ vars.EC2_INSTANCE_ID }}" \
+            --query '{Status:Status,Output:StandardOutputContent,Errors:StandardErrorContent}' \
+            --output yaml

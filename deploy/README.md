@@ -96,9 +96,38 @@ Then build the frontend with `VITE_API_BASE_URL=https://api-fyp-nana.dev-r.org`.
 
 ## Operating notes
 
-- Update the code: `git pull && docker compose up -d --build`.
+- Update the code by hand: `git pull && docker compose pull backend && docker compose up -d`
+  (the pipeline below does this for you).
 - ClamAV keeps its signatures in the `clamav-db` volume and updates them itself.
 - To save credit when the system is not needed, **Stop** the instance (not Terminate).
   Public IPv4 and the disk are still billed while it is stopped.
 - Close SSH (remove the inbound rule) once Session Manager works.
-- Do not enable `deploy-backend.yml`; it targets Elastic Beanstalk.
+
+## 6. Automatic deployment (GitHub Actions)
+
+`.github/workflows/deploy.yml` runs on every push to `main` that touches `backend/`,
+`clamav/`, `deploy/` or the workflow itself: it runs the backend tests, builds the backend
+image, pushes it to GHCR (`ghcr.io/nanafirzanah/fyp_nana-backend`), then asks the instance
+through Systems Manager to `git pull`, `docker compose pull backend` and `up -d`, and waits
+until `/health` answers. No AWS key is stored in GitHub: the workflow signs in with OIDC.
+The frontend is built by Cloudflare Pages separately.
+
+One-time setup (AWS console):
+
+1. IAM > Identity providers > Add provider: OpenID Connect,
+   `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
+2. A policy `SafeFileDeployPolicy` that allows `ssm:SendCommand` on this instance and on the
+   document `AWS-RunShellScript`, plus `ssm:GetCommandInvocation` and
+   `ssm:ListCommandInvocations`.
+3. A role `SafeFileGitHubDeployRole` (web identity, provider above, audience
+   `sts.amazonaws.com`) with that policy. Its trust policy must limit `sub` to
+   `repo:<owner>/<repo>:ref:refs/heads/main`.
+4. GitHub > Settings > Secrets and variables > Actions > **Variables**: `AWS_ROLE_ARN` (the
+   role ARN) and `EC2_INSTANCE_ID`.
+5. After the first run, GitHub > your profile > Packages > `fyp_nana-backend` > Package
+   settings > Change visibility > **Public**, so the instance can pull the image without a
+   password (the image holds no secret: all settings come from `backend.env`). Then re-run
+   the failed deploy job.
+
+To roll back, run the workflow again from an older commit, or on the instance set the image to an
+older tag (`...:<commit sha>`) in `docker-compose.yml` and `docker compose up -d`.

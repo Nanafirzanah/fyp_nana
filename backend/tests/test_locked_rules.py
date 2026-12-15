@@ -118,6 +118,7 @@ def test_admin_can_move_a_locked_file(world):
 def folder_world(monkeypatch, files):
     log = []
     monkeypatch.setattr(dynamodb_client, "get_all_subfolder_ids", lambda d, f: [])
+    monkeypatch.setattr(dynamodb_client, "get_folders_by_department", lambda d, **k: [])
     monkeypatch.setattr(dynamodb_client, "get_documents_by_department", lambda d, folder_id=None: files)
     monkeypatch.setattr(s3_client, "delete_file_by_key", lambda key: log.append(("s3", key)))
     monkeypatch.setattr(dynamodb_client, "delete_document", lambda d, f: log.append(("doc", f)))
