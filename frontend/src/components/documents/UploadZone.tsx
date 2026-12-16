@@ -87,6 +87,7 @@ export default function UploadZone({ onUpload, uploading }: UploadZoneProps) {
         multiple
         accept={ACCEPTED_EXTENSIONS.join(",")}
         className="hidden"
+        onClick={(e) => e.stopPropagation()}
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []);
           e.target.value = "";
@@ -98,6 +99,9 @@ export default function UploadZone({ onUpload, uploading }: UploadZoneProps) {
         type="file"
         multiple
         className="hidden"
+        // Without this the click bubbles to the drop zone, which opens the
+        // file picker first and the folder picker never appears.
+        onClick={(e) => e.stopPropagation()}
         {...FOLDER_INPUT_ATTRS}
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []);
