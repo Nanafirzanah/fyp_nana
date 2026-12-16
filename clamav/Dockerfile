@@ -29,3 +29,10 @@ RUN sed -i \
 # Malaysian time in the log, so its lines can be matched with the app's Scan Log.
 RUN apk add --no-cache tzdata
 ENV TZ=Asia/Kuala_Lumpur
+
+# Demo signatures (NOT real malware): harmless text files containing a SafeFile marker
+# are reported as SafeFile.<Type>.Demo, to show several threat types in a demonstration.
+# Copied at every start, because /var/lib/clamav is usually a volume that hides files
+# put there while building the image.
+COPY safefile-demo.ndb /safefile/
+ENTRYPOINT ["/bin/sh", "-c", "cp /safefile/safefile-demo.ndb /var/lib/clamav/ && exec /init"]

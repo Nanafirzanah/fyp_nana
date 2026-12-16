@@ -14,7 +14,7 @@ import type {
   ViewResponse,
   ScanReceipt,
 } from "../types";
-import { getApiBaseUrl, authHeaders, handleResponse } from "./utils";
+import { getApiBaseUrl, authHeaders, handleResponse, postForm } from "./utils";
 import type { EncryptedFile } from "../crypto/lockCrypto";
 
 // UPLOAD
@@ -23,6 +23,7 @@ export async function uploadDocument(
   idToken: string,
   file: File,
   folderId?: string,
+  onSent?: (fraction: number) => void,
 ): Promise<UploadResponse> {
   const formData = new FormData();
   formData.append("file", file);
@@ -30,12 +31,7 @@ export async function uploadDocument(
   const url = new URL(`${getApiBaseUrl()}/documents/upload`);
   if (folderId) url.searchParams.set("folder_id", folderId);
 
-  const response = await fetch(url.toString(), {
-    method: "POST",
-    headers: authHeaders(idToken),
-    body: formData,
-  });
-  return handleResponse<UploadResponse>(response);
+  return postForm<UploadResponse>(url.toString(), idToken, formData, onSent);
 }
 
 /**
@@ -47,15 +43,16 @@ export async function uploadDocument(
 export async function scanDocument(
   idToken: string,
   file: File,
+  onSent?: (fraction: number) => void,
 ): Promise<ScanReceipt> {
   const formData = new FormData();
   formData.append("file", file);
-  const response = await fetch(`${getApiBaseUrl()}/documents/scan`, {
-    method: "POST",
-    headers: authHeaders(idToken),
-    body: formData,
-  });
-  return handleResponse<ScanReceipt>(response);
+  return postForm<ScanReceipt>(
+    `${getApiBaseUrl()}/documents/scan`,
+    idToken,
+    formData,
+    onSent,
+  );
 }
 
 /**
@@ -69,6 +66,7 @@ export async function uploadLockedDocument(
   encrypted: EncryptedFile,
   scanId: string,
   folderId?: string,
+  onSent?: (fraction: number) => void,
 ): Promise<UploadResponse> {
   const formData = new FormData();
   formData.append(
@@ -89,12 +87,7 @@ export async function uploadLockedDocument(
   const url = new URL(`${getApiBaseUrl()}/documents/upload-locked`);
   if (folderId) url.searchParams.set("folder_id", folderId);
 
-  const response = await fetch(url.toString(), {
-    method: "POST",
-    headers: authHeaders(idToken),
-    body: formData,
-  });
-  return handleResponse<UploadResponse>(response);
+  return postForm<UploadResponse>(url.toString(), idToken, formData, onSent);
 }
 
 // LIST

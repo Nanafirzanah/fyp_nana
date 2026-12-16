@@ -40,7 +40,9 @@ import LockFileModal from "../components/documents/LockFileModal";
 import LockFolderModal, {
   type LockFolderProgress,
 } from "../components/documents/LockFolderModal";
-import VirusWarningModal from "../components/documents/VirusWarningModal";
+import VirusWarningModal, {
+  type Threat,
+} from "../components/documents/VirusWarningModal";
 import {
   base64ToBytes,
   createEncryptionContext,
@@ -72,6 +74,12 @@ import {
 } from "../utils/uploadItems";
 import ConfirmModal from "../components/ui/ConfirmModal";
 import SuccessDialog from "../components/ui/SuccessDialog";
+import UploadProgressDialog from "../components/ui/UploadProgressDialog";
+import {
+  moveFile,
+  type FileProgress,
+  type UploadStage,
+} from "../utils/uploadProgress";
 import { toast } from "sonner";
 import SkeletonRow from "../components/documents/SkeletonRow";
 import MoveModal from "../components/documents/MoveModal";
@@ -106,9 +114,10 @@ function failureMessage(err: unknown, fallback: string): string {
 }
 
 // "422: A virus was found in this file (Eicar-Test-Signature). ..." -> " (Eicar-Test-Signature)"
-function virusName(message: string): string {
-  const match = message.match(/\(([^)]+)\)/);
-  return match ? ` (${match[1]})` : "";
+// The server's refusal reads "422: A virus was found in this file (<name>). ...".
+// Other 422 answers are not virus detections and give null.
+function detectedVirus(message: string): string | null {
+  return message.match(/A virus was found in this file \(([^)]+)\)/)?.[1] ?? null;
 }
 
 export default function DocumentsPage({
@@ -120,6 +129,10 @@ export default function DocumentsPage({
   // The list is "loading" until the data for the current folder has arrived.
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState<{
+    locked: boolean;
+    files: FileProgress[];
+  } | null>(null);
   const [pendingUpload, setPendingUpload] = useState<UploadItem[] | null>(
     null,
   );
@@ -156,6 +169,8 @@ export default function DocumentsPage({
     signature: string;
     purpose: "download" | "view";
   } | null>(null);
+  // Files of the last upload that the server refused because of a virus.
+  const [uploadThreats, setUploadThreats] = useState<Threat[]>([]);
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -408,10 +423,21 @@ export default function DocumentsPage({
     setUploading(true);
     const total = items.length;
     const topFolder = singleTopFolder(items);
-    const verb = password ? "Encrypting and uploading" : "Uploading";
-    const id = toast.loading(
-      total > 1 ? `${verb} ${total} files...` : `${verb} file...`,
-    );
+    const started = Date.now();
+    setProgress({
+      locked: password !== null,
+      files: items.map((i) => ({
+        name: displayPath(i),
+        stage: "waiting",
+        sent: 0,
+        since: started,
+      })),
+    });
+    const step = (index: number, stage: UploadStage, sent = 0) =>
+      setProgress(
+        (p) =>
+          p && { ...p, files: moveFile(p.files, index, stage, sent, Date.now()) },
+      );
 
     // 1. Create the folders first, one path at a time (cheap: new folders are
     //    created without listing, existing ones are reused).
@@ -454,15 +480,15 @@ export default function DocumentsPage({
         );
       } catch (err) {
         console.error(err);
-        toast.error("Encryption failed. Try again.", { id });
+        toast.error("Encryption failed. Try again.");
+        setProgress(null);
         setUploading(false);
         return;
       }
     }
 
     // 3. Upload, a few files at a time.
-    let finished = 0;
-    const results = await runPool(items, UPLOAD_PARALLELISM, async (item) => {
+    const uploadOne = async (item: UploadItem, index: number) => {
       const key = item.folderPath.join("/");
       if (brokenPaths.has(key)) throw new Error("folder-failed");
       const targetFolderId = folderIds.get(key);
@@ -470,8 +496,11 @@ export default function DocumentsPage({
       if (context) {
         // The server cannot read a locked file afterwards, so the original is
         // scanned first; the receipt proves the scan at upload.
-        const receipt = await scanDocument(idToken, item.file);
+        const receipt = await scanDocument(idToken, item.file, (sent) =>
+          step(index, sent < 1 ? "sending" : "scanning", sent),
+        );
         notFullyScanned = receipt.result === "not_fully_scanned";
+        step(index, "encrypting");
         const encrypted = await encryptWithContext(
           context,
           new Uint8Array(await item.file.arrayBuffer()),
@@ -482,24 +511,42 @@ export default function DocumentsPage({
           encrypted,
           receipt.scan_id,
           targetFolderId,
+          (sent) => step(index, sent < 1 ? "uploading" : "saving", sent),
         );
       } else {
-        const uploaded = await uploadDocument(idToken, item.file, targetFolderId);
+        const uploaded = await uploadDocument(
+          idToken,
+          item.file,
+          targetFolderId,
+          (sent) => step(index, sent < 1 ? "sending" : "scanning", sent),
+        );
         notFullyScanned = uploaded.scan_result === "not_fully_scanned";
       }
-      finished++;
-      if (total > 1) {
-        toast.loading(`${verb} ${finished} of ${total}...`, { id });
-      }
       return { notFullyScanned };
+    };
+    const results = await runPool(items, UPLOAD_PARALLELISM, async (item) => {
+      const index = items.indexOf(item);
+      try {
+        const result = await uploadOne(item, index);
+        step(index, "done");
+        return result;
+      } catch (err) {
+        step(index, "failed");
+        throw err;
+      }
     });
 
     const failed: { name: string; reason: string }[] = [];
+    const threats: Threat[] = [];
     results.forEach((result, index) => {
       if (result.status === "fulfilled") return;
       console.error(result.reason);
       const message =
         result.reason instanceof Error ? result.reason.message : "";
+      const signature = detectedVirus(message);
+      if (signature) {
+        threats.push({ fileName: displayPath(items[index]), signature });
+      }
       failed.push({
         name: displayPath(items[index]),
         reason:
@@ -507,8 +554,8 @@ export default function DocumentsPage({
             ? "could not create its folder"
             : /^(403|409|429)/.test(message)
               ? message.replace(/^\d{3}:\s*/, "").replace(/\.$/, "").toLowerCase()
-              : message.startsWith("422")
-              ? `a virus was found${virusName(message)}`
+              : signature
+              ? `a virus was found (${signature})`
               : message.includes("virus scanner")
                 ? "the virus scanner is not available"
                 : message.startsWith("413")
@@ -528,6 +575,9 @@ export default function DocumentsPage({
     if (succeededCount > 0 || foldersCreated > 0) {
       await loadData();
     }
+    // Leave the finished ring on screen long enough to be read.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    setProgress(null);
 
     const filesWord = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
     const foldersNote =
@@ -540,7 +590,6 @@ export default function DocumentsPage({
         password
           ? `${filesWord(total)} encrypted and uploaded${foldersNote}`
           : `${filesWord(total)} uploaded${foldersNote}`,
-        { id },
       );
       setSuccessDialog({
         message: topFolder
@@ -557,10 +606,7 @@ export default function DocumentsPage({
     } else if (succeededCount > 0) {
       toast.success(
         `${succeededCount} of ${total} files uploaded${foldersNote}`,
-        { id },
       );
-    } else {
-      toast.dismiss(id);
     }
 
     if (unscanned.length > 0) {
@@ -572,13 +618,18 @@ export default function DocumentsPage({
       );
     }
 
-    const shown = failed.slice(0, 5);
+    // Virus detections are shown in the warning popup instead of a notice.
+    setUploadThreats(threats);
+    const shown = failed
+      .filter(({ name }) => !threats.some((t) => t.fileName === name))
+      .slice(0, 5);
     shown.forEach(({ name, reason }) => {
       toast.error(`"${name}" not uploaded - ${reason}`);
     });
-    if (failed.length > shown.length) {
+    const notShown = failed.length - threats.length - shown.length;
+    if (notShown > 0) {
       toast.error(
-        `${failed.length - shown.length} more files were not uploaded`,
+        `${notShown} more files were not uploaded`,
       );
     }
 
@@ -1177,6 +1228,10 @@ export default function DocumentsPage({
         />
       )}
 
+      {progress && (
+        <UploadProgressDialog files={progress.files} locked={progress.locked} />
+      )}
+
       {/* Success confirmation (upload / locked download) */}
       {successDialog && (
         <SuccessDialog
@@ -1212,8 +1267,12 @@ export default function DocumentsPage({
       {/* ClamAV found a virus in an unlocked file: continue or cancel */}
       {virusWarning && (
         <VirusWarningModal
-          fileName={virusWarning.doc.display_name}
-          signature={virusWarning.signature}
+          threats={[
+            {
+              fileName: virusWarning.doc.display_name,
+              signature: virusWarning.signature,
+            },
+          ]}
           purpose={virusWarning.purpose}
           onCancel={() => setVirusWarning(null)}
           onContinue={() => {
@@ -1222,6 +1281,14 @@ export default function DocumentsPage({
             if (purpose === "download") void handleDownload(doc, true);
             else void handleView(doc, true);
           }}
+        />
+      )}
+
+      {uploadThreats.length > 0 && (
+        <VirusWarningModal
+          purpose="upload"
+          threats={uploadThreats}
+          onCancel={() => setUploadThreats([])}
         />
       )}
 
